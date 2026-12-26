@@ -47,6 +47,9 @@ class FakePmdb:
     def put(self, url, **kwargs):
         return self._receive("PUT", url, kwargs)
 
+    def delete(self, url, **kwargs):
+        return self._receive("DELETE", url, kwargs)
+
     def sleep(self, seconds):
         self.waits.append(seconds)
         self.now += seconds
@@ -96,6 +99,11 @@ class FakePmdb:
     def _answer(self, method, path, body, params):
         if path == "/watched" and method == "GET":
             return self._page(self.plays, params, 100)
+        if path == "/watched" and method == "DELETE":
+            # Every play that matches all given parameters, so of the whole show without season and episode.
+            kept = [play for play in self.plays if any(play.get(name) != value for name, value in params.items())]
+            deleted, self.plays = len(self.plays) - len(kept), kept
+            return Response(200, {"success": True, "deleted": deleted})
         if path == "/watched":
             # "Each call creates a new play."
             self.plays.append({"id": f"play_{next(self._ids)}", "season": None, "episode": None, **body})

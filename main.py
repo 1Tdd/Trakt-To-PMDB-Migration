@@ -20,7 +20,7 @@ from job_control import LONG_WAIT_SECONDS, checkpoint, pause, seconds_left
 load_dotenv()
 
 pmdb_api_url = "https://publicmetadb.com/api"
-version = "1.1.2"
+version = "2.0.0"
 userAgent = f"TraktMigration/{version}"
 
 REQUEST_TIMEOUT = (5, 30)
