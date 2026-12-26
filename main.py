@@ -4,6 +4,7 @@ import math
 import os
 import queue
 import re
+import time
 from collections import Counter, namedtuple
 from dataclasses import dataclass, field
 from email.utils import parsedate_to_datetime
@@ -72,7 +73,7 @@ class SyncContext:
     def username(self) -> str:
         return (self.trakt_profile or {}).get("username", "")
     
-def log(message: str, ctx: SyncContext = None, level: str = "info", kind: str = "log") -> None:
+def log(message: str, ctx: SyncContext = None, level: str = "info", kind: str = "log", **details) -> None:
     checkpoint()
     event_queue = ctx.event_queue if ctx else None
     username = ctx.username if ctx and ctx.username else "SYSTEM"
@@ -90,7 +91,7 @@ def log(message: str, ctx: SyncContext = None, level: str = "info", kind: str = 
 
     if event_queue and level.lower() != "verbose":
         try:
-            event_queue.put_nowait({"type": kind, "message": message, "level": level})
+            event_queue.put_nowait({"type": kind, "message": message, "level": level, **details})
         except queue.Full:
             pass
 
@@ -193,7 +194,7 @@ def wait_for_rate_limit(ctx: SyncContext, response, times: int, limited: str) ->
         raise StageStopped(f"PMDB's limit on {limited} lasts too long to finish this stage now.")
     if seconds >= 30:
         log(f"PMDB is limiting {limited}. Continuing automatically in about {math.ceil(seconds / 60)} minute(s).",
-            level="warning", ctx=ctx, kind="waiting")
+            level="warning", ctx=ctx, kind="waiting", until=int(time.time() + seconds))
     pause(seconds)
 
 

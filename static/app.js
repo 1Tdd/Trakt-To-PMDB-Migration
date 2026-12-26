@@ -69,7 +69,7 @@ async function clearPrivateLocalData() {
     localStorage.removeItem("logs_expires_at");
     PRIVATE_LOCAL_KEYS.forEach(key => localStorage.removeItem(key));
     localStorage.removeItem("private_data_expires_at");
-    // Keep events_url: forgetting a running job could cause duplicate migration writes.
+    // Keep events_url, so a running migration can still be followed.
 }
 
 function setPrivateDataExpiry(key) {
@@ -506,7 +506,7 @@ function describeLogEntry(entry) {
     let message = typeof entry.message === "string" ? entry.message : "Migration update";
     if (entry.type === "complete" || entry.type === "critical") {
         message = level === "success" ? "Migration completed successfully." :
-            "Migration did not fully succeed. Review the failed stages in PMDB before retrying; your export is preserved.";
+            "Migration did not fully succeed. Your export is preserved: repeat the unfinished stages to continue, items already in PMDB are skipped.";
     }
     const steps = Array.isArray(entry.steps) ? entry.steps.map(step =>
         `${step.name || step.id || "Stage"}: ${step.status || "unknown"}`).join(" · ") : "";
@@ -692,20 +692,20 @@ syncSubmitButton.addEventListener("click", async () => {
 
                 if (data.events_url) {
                     // Store the events URL in local storage so the status page can use it to listen for updates.
+                    forgetMigration();
                     localStorage.setItem("events_url", data.events_url);
                     localStorage.removeItem("logs_expires_at");
                     localStorage.removeItem("migration_logs"); // Clear any existing logs
                     localStorage.setItem("migration_progress_percent", "0");
-                    localStorage.removeItem("migration_progress");
-                    localStorage.removeItem("migration_steps");
-                    localStorage.removeItem("migration_retry_options");
+                    // Select the same stages again if the result never arrives.
+                    localStorage.setItem("migration_retry_options", JSON.stringify(Object.keys(syncOptions).filter(option => syncOptions[option] === true)));
                     location.reload(); // Reload the page to update the status indicators
                 }
             } else {
                 alert(migrationStartError(response.status, data?.detail));
             }
         })
-        .catch(() => alert("Could not contact the server. Check the existing migration before retrying."))
+        .catch(() => alert("The server did not answer. Submit again: if the migration already started, this page will follow it."))
         .finally(() => { syncSubmitButton.disabled = false; });
 });
 
@@ -728,7 +728,7 @@ function migrationStartError(status, detail) {
         case 408: return "The upload timed out. Check your connection or select fewer datasets.";
         case 413: return "The selected data exceeds the upload limit. Select fewer datasets and try again.";
         case 422: return "The server could not read the migration data. Check the export and your selections.";
-        default: return "Could not confirm that the migration started. Check for an existing migration before retrying.";
+        default: return "Could not confirm that the migration started. Submit again: if it already started, this page will follow it.";
     }
 }
 
@@ -965,13 +965,22 @@ function isTerminalMigrationEvent(data) {
     return data.type === "complete" || data.type === "critical";
 }
 
+function forgetMigration() {
+    for (const key of ["events_url", "migration_last_event", "migration_progress", "migration_progress_percent", "migration_steps"]) {
+        localStorage.removeItem(key);
+    }
+}
+
+function waitingMessage(data) {
+    // This may be shown long after the wait began, so give a time of day instead of a duration.
+    const time = new Date(data.until * 1000).toLocaleTimeString([], {hour: "2-digit", minute: "2-digit"});
+    return data.message.replace(/in about .*$/, `at about ${time}.`);
+}
+
 async function finalizeMigration(data) {
     if (!isTerminalMigrationEvent(data)) return null;
     const outcome = migrationOutcome(data);
-    localStorage.removeItem("events_url");
-    localStorage.removeItem("migration_progress");
-    localStorage.removeItem("migration_progress_percent");
-    localStorage.removeItem("migration_steps");
+    forgetMigration();
     if (outcome.success) {
         localStorage.removeItem("migration_retry_options");
         localStorage.removeItem("trakt_data_file");
@@ -979,12 +988,13 @@ async function finalizeMigration(data) {
         alert("Migration completed successfully. Check the logs for the stage summary.");
     } else {
         localStorage.setItem("migration_retry_options", JSON.stringify(outcome.retryOptions));
-        alert(`${data.type === "critical" ? data.message + " " : ""}Migration did not fully succeed${outcome.failedNames ? ": " + outcome.failedNames : "."} Your export and logs are preserved. Only failed or unrun stages will be selected; review PMDB and reconnect before manually retrying.`);
+        const unfinished = outcome.failedNames ? ` Unfinished: ${outcome.failedNames}.` : "";
+        alert(`${data.message || "Migration did not fully succeed."}${unfinished} Your export and logs are preserved, and the unfinished stages will be selected once you connect PMDB again.`);
     }
     return outcome;
 }
 
-// Reconnect to the existing job; losing a connection must never start another migration.
+// Follow the existing job. Losing the connection never starts another migration.
 const eventsUrl = localStorage.getItem("events_url");
 if (eventsUrl) {
     mark_form_as_hidden();
@@ -994,18 +1004,73 @@ if (eventsUrl) {
     try { stageResults = JSON.parse(localStorage.getItem("migration_steps") || "[]"); } catch {}
     if (!Array.isArray(stageResults)) stageResults = [];
     renderStageResults(stageResults);
-    const eventSource = new EventSource(eventsUrl);
+    let eventSource;
     let migrationEnded = false;
-    eventSource.addEventListener("session_expired", () => {
-        migrationEnded = true;
-        eventSource.close();
-        setMigrationMessage("Session expired or disconnected. Reconnect PMDB to follow this migration; it continues on the server.");
+    const askForKey = "Connect PMDB with the same key to see this migration again. It does not need this page to continue.";
+    const leaveButton = document.getElementById("leave-migration");
+    leaveButton.addEventListener("click", () => {
+        if (!confirm("Stop following this migration? If it is still running it continues on the server, but this page will not show its result.")) return;
+        forgetMigration();
+        location.reload();
     });
-    eventSource.onmessage = async (event) => {
+
+    function follow() {
+        leaveButton.hidden = true;
+        eventSource = new EventSource(eventsUrl);
+        eventSource.addEventListener("session_expired", () => {
+            eventSource.close();
+            explainPause(askForKey);
+        });
+        eventSource.onmessage = receive;
+        eventSource.onerror = () => {
+            if (migrationEnded || isPageUnloading) {
+                eventSource.close();
+                return;
+            }
+            // The browser reconnects by itself after a lost connection, but not after a refusal.
+            if (eventSource.readyState === EventSource.CLOSED) checkMigration();
+            else setMigrationMessage("Connection interrupted. Reconnecting to the existing migration...");
+        };
+    }
+
+    function explainPause(message) {
+        setMigrationMessage(message);
+        leaveButton.hidden = false;
+    }
+
+    // EventSource does not tell why the server refused it, so ask.
+    async function checkMigration() {
+        let status = 0;
+        try { status = (await fetch(eventsUrl.replace(/\/events$/, ""))).status; } catch {}
+        if (migrationEnded || isPageUnloading) return;
+        if (status === 404) {
+            migrationEnded = true;
+            const completed = stageResults.filter(result => result.status === "completed").map(result => result.option);
+            let options = [];
+            try { options = JSON.parse(localStorage.getItem("migration_retry_options") || "[]"); } catch {}
+            localStorage.setItem("migration_retry_options", JSON.stringify(options.filter(option => !completed.includes(option))));
+            forgetMigration();
+            sessionStorage.setItem("session_action_message", "The server no longer has your last migration: it was restarted, or the result is more than 24 hours old. Whatever was imported is in PMDB. To continue, connect PMDB and submit again: items already in PMDB are skipped.");
+            location.reload();
+        } else if (status === 401) {
+            explainPause(askForKey);
+        } else if (status === 403) {
+            explainPause("This migration belongs to another PMDB account. Connect with the key of that account to see it again.");
+        } else {
+            explainPause("The server cannot be reached at the moment. Trying again every few seconds...");
+            setTimeout(status === 200 ? follow : checkMigration, 5000);
+        }
+    }
+
+    async function receive(event) {
         if (migrationEnded) return;
         let data;
         try { data = JSON.parse(event.data); } catch { return; }
-        appendMigrationLog(data);
+        // The server repeats earlier events after a reload. They update the page, but belong in the log only once.
+        const eventId = Number(event.lastEventId || 0);
+        const repeated = eventId > 0 && eventId <= Number(localStorage.getItem("migration_last_event") || 0);
+        if (eventId > 0 && !repeated) localStorage.setItem("migration_last_event", String(eventId));
+        if (isTerminalMigrationEvent(data) || (!repeated && data.type !== "item_progress")) appendMigrationLog(data);
         if (Array.isArray(data.steps)) {
             stageResults = data.steps;
             localStorage.setItem("migration_steps", JSON.stringify(stageResults));
@@ -1022,6 +1087,8 @@ if (eventsUrl) {
                 localStorage.setItem("migration_progress_percent", String(percent));
                 renderStageResults(stageResults, step);
             }
+        } else if (data.type === "waiting") {
+            setMigrationMessage(waitingMessage(data));
         } else if (data.message && data.type === "progress") {
             setMigrationMessage(data.message);
         }
@@ -1039,17 +1106,9 @@ if (eventsUrl) {
             }
             location.reload();
         }
-    };
-    eventSource.onerror = () => {
-        if (migrationEnded || isPageUnloading) {
-            eventSource.close();
-            return;
-        }
-        // EventSource reconnects automatically; the saved job ID prevents accidental duplicate writes.
-        setMigrationMessage(eventSource.readyState === EventSource.CLOSED
-            ? "Could not reconnect. Refresh or sign in again to inspect this job; do not submit it again while its result is unknown."
-            : "Connection interrupted. Reconnecting to the existing migration...");
-    };
+    }
+
+    follow();
 } else {
     const progressBar = document.querySelector(".skill-bar");
     const progressBox = document.querySelector(".sf-skill");

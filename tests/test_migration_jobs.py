@@ -151,6 +151,41 @@ class MigrationJobTests(unittest.TestCase):
             self.assertIsNone(webserver.get_completed_job("bounded-1"))
         self.assertEqual(len(webserver.completed_jobs), 0)
 
+    def test_page_can_ask_why_it_cannot_follow_a_job(self):
+        webserver.add_job("known-job", webserver.create_event_queue(), KEY)
+        self.addCleanup(webserver.sessions.clear)
+
+        def ask(job_id, key=None):
+            client = TestClient(webserver.app, base_url="https://migration.test")
+            if key:
+                client.cookies.set(webserver.session_cookie_name, webserver.sessions.create(key))
+            response = client.get(f"/migrate/{job_id}")
+            return response.status_code, response.json().get("running")
+
+        self.assertEqual(ask("lost-job"), (404, None))  # After a restart nobody has a session.
+        self.assertEqual(ask("lost-job", KEY), (404, None))
+        self.assertEqual(ask("known-job"), (401, None))
+        self.assertEqual(ask("known-job", "test-only-other-key"), (403, None))
+        self.assertEqual(ask("known-job", KEY), (200, True))
+        webserver.finish_job("known-job", {"type": "complete", "success": True})
+        self.assertEqual(ask("known-job", KEY), (200, False))
+
+    def test_progress_counts_never_push_messages_out_of_the_history(self):
+        events = webserver.create_event_queue()
+        webserver.enqueue_event(events, {"type": "log", "message": "early error"})
+        for step in range(1, 8):
+            for count in range(1000):
+                webserver.enqueue_event(events, {"type": "item_progress", "step": step, "completed": count})
+            webserver.enqueue_event(events, {"type": "progress", "step": step})
+        replayed = events.read_after(0)
+        self.assertEqual(replayed[0][1]["message"], "early error")
+        self.assertEqual([event["completed"] for _, event in replayed if event["type"] == "item_progress"], [999] * 7)
+        # A page that stayed connected still receives the newest count.
+        cursor = replayed[-1][0]
+        webserver.enqueue_event(events, {"type": "item_progress", "completed": 1})
+        webserver.enqueue_event(events, {"type": "item_progress", "completed": 2})
+        self.assertEqual([event["completed"] for _, event in events.read_after(cursor)], [2])
+
     def test_two_streams_receive_same_events_without_consuming_each_other(self):
         events = webserver.create_event_queue()
         webserver.add_job("broadcast", events, KEY)

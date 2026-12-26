@@ -108,9 +108,10 @@ jobs_lock = threading.Lock()  # Lock to synchronize access to the running_jobs l
 # Keep the existing-job check and registration atomic across concurrent requests.
 # This lock is separate because a newly started worker also acquires jobs_lock.
 job_start_lock = threading.Lock()
-# Keep only safe terminal summaries so a fast job can be inspected after reconnect.
-COMPLETED_JOB_TTL = 10 * 60
-MAX_COMPLETED_JOBS = 32
+# Keep only safe terminal summaries, as long as browsers keep the export: a migration can take hours,
+# so people come back for the result later.
+COMPLETED_JOB_TTL = 24 * 60 * 60
+MAX_COMPLETED_JOBS = 128
 completed_jobs = OrderedDict()
 server_start_time = datetime.now()
 
@@ -130,6 +131,9 @@ class ReplayEventQueue(queue.Queue):
             self._put(item)
             self.unfinished_tasks += 1
             self.sequence += 1
+            # Later readers only need the latest count. Dropping older ones keeps room for errors and warnings.
+            if self.history and all(event.get("type") == "item_progress" for event in (item, self.history[-1][1])):
+                self.history.pop()
             self.history.append((self.sequence, item))
             self.not_empty.notify()
 
@@ -563,6 +567,24 @@ def stream_sync_job(job_id: str, pmdb_api_key: str, request: Request, session_ow
                 await asyncio.sleep(0.1)
 
     return StreamingResponse(event_generator(), media_type="text/event-stream", headers={"X-Accel-Buffering": "no"})
+
+
+@app.get("/migrate/{job_id}")
+def migrate_job_status(job_id: str, request: Request) -> dict:
+    """Tell a page why its event stream was refused, which EventSource cannot.
+
+    An unknown job is reported without a session too: after a restart nobody has one, and job IDs cannot be guessed.
+    """
+    job = get_running_job(job_id)
+    known = job or get_completed_job(job_id)
+    if known is None:
+        raise HTTPException(status_code=404, detail="Job not found")
+    owner = sessions.owner(request.cookies.get(session_cookie_name))
+    if owner is None:
+        raise HTTPException(status_code=401, detail="Not authenticated with PMDB")
+    if not hmac.compare_digest(owner, known["owner_digest"]):
+        raise HTTPException(status_code=403, detail="Forbidden: This job belongs to another PMDB account")
+    return {"running": job is not None}
 
 
 @app.get("/migrate/{job_id}/events")

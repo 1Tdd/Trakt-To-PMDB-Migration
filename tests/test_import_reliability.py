@@ -3,6 +3,7 @@ import http.server
 import queue
 import random
 import threading
+import time
 import unittest
 from collections import Counter
 from unittest.mock import patch
@@ -177,8 +178,10 @@ class ListTests(ReliabilityTest):
         self.assertTrue(self.import_lists(*[trakt_list(f"List {number}", entry("movie", number)) for number in range(1, 26)]))
         self.assertEqual([row["name"] for row in self.pmdb.lists], [f"List {number}" for number in range(1, 26)])
         self.assertEqual(len(self.pmdb.waits), 2)
-        self.assertEqual([event["message"] for event in self.events("waiting")],
+        waiting = self.events("waiting")
+        self.assertEqual([event["message"] for event in waiting],
                          ["PMDB is limiting new lists. Continuing automatically in about 60 minute(s)."] * 2)
+        self.assertAlmostEqual(waiting[0]["until"], time.time() + 3600, delta=60)
 
     def test_repeating_an_import_reuses_and_completes_earlier_lists(self):
         full = trakt_list("Best", entry("movie", 1), entry("show", 2), entry("movie", 3))

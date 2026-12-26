@@ -6,7 +6,7 @@ const { test } = require('node:test');
 
 const source = fs.readFileSync(path.join(__dirname, '..', 'static', 'app.js'), 'utf8');
 const functionNames = ['resumeReviewRows', 'describeLogEntry', 'exportBasename', 'normaliseExportEntryName', 'matchesListExportEntry',
-    'migrationStartError', 'migrationPayload', 'filterSyncOptions', 'restoredMigrationProgress', 'migrationOutcome', 'isTerminalMigrationEvent', 'finalizeMigration', 'renderStageResults', 'clearPrivateLocalData', 'setPrivateDataExpiry', 'expirePrivateLocalData'];
+    'migrationStartError', 'migrationPayload', 'filterSyncOptions', 'restoredMigrationProgress', 'migrationOutcome', 'isTerminalMigrationEvent', 'forgetMigration', 'waitingMessage', 'finalizeMigration', 'renderStageResults', 'clearPrivateLocalData', 'setPrivateDataExpiry', 'expirePrivateLocalData'];
 const extracted = functionNames.map(name => {
     const match = source.match(new RegExp('^(?:async )?function ' + name + '\\([^]*?^}', 'm'));
     assert.ok(match, `The application exposes ${name}`);
@@ -76,23 +76,40 @@ function browserFixture(initialStorage = {}, checkboxes = []) {
     return { context, storage, state };
 }
 
-function streamFixture() {
-    const fixture = browserFixture({ events_url: '/fixture/events', trakt_data_file: 'fixture.zip', migration_logs: 'fixture-log' });
+function streamFixture(initialStorage = {}) {
+    const fixture = browserFixture({ events_url: '/fixture/events', trakt_data_file: 'fixture.zip', migration_logs: 'fixture-log', ...initialStorage });
     const { context, state } = fixture;
-    Object.assign(state, { closeCalls: 0, reloadCalls: 0, progress: [], messages: [] });
+    Object.assign(state, { closeCalls: 0, reloadCalls: 0, progress: [], messages: [], streams: 0, asked: [], timers: [],
+        leave: { hidden: true, addEventListener: (name, handler) => { state.leave[name] = handler; } } });
+    context.document.getElementById = id => id === 'leave-migration' ? state.leave : null;
     Object.assign(context, {
         mark_form_as_hidden: () => {},
         updateProgressBar: value => state.progress.push(value),
         appendMigrationLog: entry => state.messages.push(entry),
-        setMigrationMessage: () => {},
+        setMigrationMessage: message => { state.message = message; },
         isPageUnloading: false,
         location: { reload: () => { state.reloadCalls += 1; } },
+        sessionStorage: { setItem: (key, value) => { state[key] = value; } },
+        confirm: () => state.confirmed,
+        setTimeout: (callback, delay) => { state.timers.push({ callback, delay }); },
+        fetch: async url => {
+            state.asked.push(url);
+            if (!state.jobStatus) throw new Error('synthetic network failure');
+            return { status: state.jobStatus };
+        },
         EventSource: class {
+            static CLOSED = 2;
             addEventListener(name, handler) { this[name] = handler; }
-            constructor(url) { this.url = url; state.stream = this; }
+            constructor(url) { this.url = url; state.stream = this; state.streams += 1; }
             close() { state.closeCalls += 1; }
         },
     });
+    state.refuse = async jobStatus => {
+        state.jobStatus = jobStatus;
+        state.stream.readyState = 2;
+        state.stream.onerror();
+        await new Promise(resolve => setImmediate(resolve));
+    };
     // Execute the real EventSource setup and callback, rather than duplicating
     // the application's dispatch condition in this regression test.
     vm.runInContext(source.slice(source.indexOf('const eventsUrl = localStorage.getItem("events_url");'), source.lastIndexOf('})();')), context);
@@ -274,6 +291,94 @@ test('session revocation closes the stream without forgetting or resubmitting th
     assert.equal(state.closeCalls, 1);
     assert.equal(storage.get('events_url'), '/fixture/events');
     assert.equal(state.clearCalls, 0);
+    assert.match(state.message, /Connect PMDB with the same key/);
+});
+
+test('a job the server no longer has gives the form back with its unfinished stages selected', async () => {
+    const {storage, state} = streamFixture({
+        migration_last_event: '12', migration_progress_percent: '40',
+        migration_steps: JSON.stringify([{id: 'watchlist', option: 'sync_watchlist_choice', status: 'completed'}, {id: 'lists', option: 'sync_lists_choice', status: 'failed'}]),
+        migration_retry_options: JSON.stringify(['sync_watchlist_choice', 'sync_lists_choice', 'sync_dropped_shows_choice']),
+    });
+    await state.refuse(404);
+    assert.deepEqual(state.asked, ['/fixture']);
+    assert.deepEqual(['events_url', 'migration_last_event', 'migration_progress_percent', 'migration_steps'].filter(key => storage.has(key)), []);
+    assert.deepEqual(JSON.parse(storage.get('migration_retry_options')), ['sync_lists_choice', 'sync_dropped_shows_choice']);
+    assert.equal(storage.get('trakt_data_file'), 'fixture.zip');
+    assert.equal(state.clearCalls, 0);
+    assert.match(state.session_action_message, /no longer has your last migration/);
+    assert.equal(state.reloadCalls, 1);
+});
+
+test('a job that cannot be shown to this visitor is explained, kept, and can be left on request', async () => {
+    for (const [status, explanation] of [[401, /same key/], [403, /another PMDB account/]]) {
+        const {storage, state} = streamFixture();
+        assert.equal(state.leave.hidden, true);
+        await state.refuse(status);
+        assert.match(state.message, explanation);
+        assert.equal(state.leave.hidden, false);
+        assert.equal(state.timers.length, 0);
+        state.confirmed = false;
+        state.leave.click();
+        assert.equal(storage.get('events_url'), '/fixture/events');
+        assert.equal(state.reloadCalls, 0);
+        state.confirmed = true;
+        state.leave.click();
+        assert.equal(storage.has('events_url'), false);
+        assert.equal(storage.get('trakt_data_file'), 'fixture.zip');
+        assert.equal(state.reloadCalls, 1);
+    }
+});
+
+test('an unreachable server is asked again until the job can be followed', async () => {
+    const {storage, state} = streamFixture();
+    await state.refuse(0);
+    for (const status of [502, 200]) {
+        assert.match(state.message, /cannot be reached/);
+        assert.equal(state.leave.hidden, false);
+        const {callback, delay} = state.timers.shift();
+        assert.ok(delay >= 1000);
+        state.jobStatus = status;
+        await callback();
+    }
+    assert.equal(state.streams, 1);
+    state.timers.shift().callback();
+    assert.equal(state.streams, 2);
+    assert.equal(state.leave.hidden, true);
+    assert.equal(storage.get('events_url'), '/fixture/events');
+});
+
+test('a dropped connection is left to the browser, which reconnects by itself', () => {
+    const {state} = streamFixture();
+    state.stream.readyState = 0;
+    state.stream.onerror();
+    assert.match(state.message, /Reconnecting/);
+    assert.deepEqual(state.asked, []);
+    assert.equal(state.closeCalls, 0);
+});
+
+test('events repeated after a reload update the page but are logged once, and counts are not logged', async () => {
+    const {storage, state} = streamFixture({migration_last_event: '2'});
+    const send = (lastEventId, entry) => state.stream.onmessage({lastEventId, data: JSON.stringify(entry)});
+    await send('1', {type: 'log', message: 'first'});
+    await send('2', {type: 'item_progress', step: 1, completed: 5, total: 10, stage: 'watchlist'});
+    assert.equal(state.message, 'watchlist: 5 / 10');
+    await send('3', {type: 'log', message: 'third'});
+    await send('4', {type: 'item_progress', step: 1, completed: 6, total: 10, stage: 'watchlist'});
+    assert.equal(storage.get('migration_last_event'), '4');
+    // The stored result of a finished job has no number of its own, so the browser reports the previous one.
+    await send('4', {type: 'complete', success: true});
+    assert.deepEqual(state.messages.map(entry => entry.message || entry.type), ['third', 'complete']);
+});
+
+test('a long wait is shown with the time at which it ends', async () => {
+    const {context, state} = streamFixture();
+    const until = Date.UTC(2026, 0, 1, 12, 30) / 1000;
+    await state.stream.onmessage({lastEventId: '1', data: JSON.stringify({type: 'waiting', until,
+        message: 'PMDB is limiting new lists. Continuing automatically in about 60 minute(s).'})});
+    const time = new Date(until * 1000).toLocaleTimeString([], {hour: '2-digit', minute: '2-digit'});
+    assert.equal(state.message, `PMDB is limiting new lists. Continuing automatically at about ${time}.`);
+    assert.equal(context.waitingMessage({until, message: 'Other text'}), 'Other text');
 });
 
 test('new export does not extend old logs', async () => {
