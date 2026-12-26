@@ -2,6 +2,7 @@ import contextlib
 import io
 import os
 import queue
+import signal
 import unittest
 from unittest.mock import Mock, patch
 
@@ -167,11 +168,25 @@ class SecurityTests(unittest.TestCase):
         self.assertNotIn(FAKE_KEY, response.text + output.getvalue())
 
     def test_boot_uses_assigned_port_and_one_worker(self):
-        with patch.dict(os.environ, {"domain": "https://migration.test", "SERVER_PORT": "43123"}), patch.object(start.uvicorn, "run") as run:
+        with patch.dict(os.environ, {"domain": "https://migration.test", "SERVER_PORT": "43123"}), patch.object(start, "serve") as run:
             start.main()
         self.assertEqual(run.call_args.kwargs["port"], 43123)
         self.assertEqual(run.call_args.kwargs["host"], "0.0.0.0")
         self.assertEqual(run.call_args.kwargs["workers"], 1)
+
+    def test_stop_signal_is_announced_while_pages_are_still_open(self):
+        self.addCleanup(webserver.shutdown_requested.clear)
+        self.addCleanup(signal.signal, signal.SIGINT, signal.signal(signal.SIGINT, signal.default_int_handler))
+        server = start.Server(start.uvicorn.Config("webserver:app", log_config=None))
+        with self.assertRaises(KeyboardInterrupt), server.capture_signals():  # uvicorn raises it again at its end.
+            signal.raise_signal(signal.SIGINT)
+            self.assertTrue(webserver.shutdown_requested.is_set())
+            self.assertTrue(server.should_exit)
+
+    def test_a_failed_start_is_reported_to_the_caller(self):
+        with patch.object(start.Server, "run"), self.assertRaises(SystemExit) as failure:
+            start.serve(log_config=None)
+        self.assertTrue(failure.exception.code)
 
     def test_boot_rejects_public_http_and_invalid_ports(self):
         for domain, port in (("http://migration.test", "8000"), ("https://migration.test", "0")):

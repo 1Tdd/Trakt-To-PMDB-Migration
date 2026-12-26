@@ -5,7 +5,10 @@ Migrate your Trakt data into The PublicMetaDb.
 **[Open the migration website](https://trakt-migration.italianodoc.eu/)**
 
 Web mode imports a Trakt export ZIP and pushes selected data to The PublicMetaDb.
-The separate CLI connects to Trakt using the Device Code flow and stores its token locally.
+The command line tool (`user.py`) does the same with the same ZIP. Neither needs a Trakt login.
+
+This is a fork of [yodaluca23/Trakt-To-PMDB-Migration](https://github.com/yodaluca23/Trakt-To-PMDB-Migration).
+It has its own version numbers, starting at 2.0.0.
 
 ## What it Migrates
 
@@ -15,7 +18,28 @@ The separate CLI connects to Trakt using the Device Code flow and stores its tok
 - Movie and Show watch history
 - Resume points (progress) for movies and shows
 
-The interactive entrypoint is `user.py`.
+PMDB lists hold whole movies and shows. Single episodes, seasons and people in a Trakt list are
+skipped, and the log says how many. A new watchlist is private. Custom lists are public only if
+they are public on Trakt.
+
+### Repeating an import
+
+Importing the same export again is safe, and so is importing a newer one later. The tool first
+reads what PMDB already has and then sends only what is missing. An import that stopped halfway
+is completed by repeating the unfinished stages.
+
+- Plays are compared by title, episode and time, to the second. Plays that occur several times in the
+  export are kept as often as they occur.
+- A Trakt list continues in the PMDB list with the same name if both share items, or if the PMDB list
+  is empty. Other lists with that name are left alone. Items are only added, never removed.
+- Duplicates created by versions before 2.0.0 are not removed.
+
+### Limits and outages
+
+PMDB allows 10 new lists per hour and counts them per IP address, so all visitors of a website share
+that limit. When it is reached, the migration waits and continues by itself. It also waits out other
+rate limits and short outages. If PMDB stays unreachable, the stage ends and can be repeated. A request
+whose answer got lost is looked up in PMDB before it is sent again.
 
 ## Planned
 
@@ -31,7 +55,7 @@ Planned features and improvements:
 ## Requirements
 
 - Python 3.10+
-- A Trakt API app (client ID + client secret), for CLI use only
+- Your Trakt export ZIP, from [Trakt Settings](https://app.trakt.tv/settings/data)
 - A PMDB API key
 
 ## Local User Setup
@@ -59,41 +83,33 @@ Then edit `.env`:
 
 ```env
 pmdb_api_key=Required
-trakt_client=Required
-trakt_secret=Required
 ```
 
-## Local User First run and authentication
+## Local User Migration
 
 Run:
 
 ```bash
-python user.py
+python user.py path/to/trakt-export.zip
 ```
 
-On first run:
-
-1. The script requests a Trakt device code.
-2. Your browser opens the Trakt verification page.
-3. After approval, the token is written to `token.json`.
-
-On later runs:
-
-- If `token.json` is still valid, it is reused.
-- If expired, it is refreshed automatically.
-
-### How migration works
-
-When you run `user.py`, you can either:
+Without a path, the script asks for it. You can then either:
 
 - Migrate everything in one go, or
 - Choose each area individually:
 	- Watchlist
-	- Lists
 	- Show watch history
 	- Movie watch history
-    - Show resume points
-    - Movie resume points
+	- Lists
+	- Dropped shows (only the website can pick them by title if the export does not list them)
+	- Show resume points
+	- Movie resume points
+
+Only areas that the export contains are offered. Run the same command again to continue after an error.
+
+Versions before 2.0.0 logged in to Trakt instead. Trakt's API now returns only the first 100 entries
+to such a request, so larger libraries were silently cut short. If you used one of those versions,
+delete `token.json`: it still contains a Trakt login.
 
 ## Webserver Usage
 
@@ -104,9 +120,24 @@ When you run `user.py`, you can either:
    and start the migration. No Trakt OAuth or cookie encryption key is required.
 5. Use Disconnect PMDB to invalidate your session. Sessions expire after one hour;
    a process restart also signs users out. A graceful shutdown waits for running
-   jobs, but a forced restart or host termination can interrupt them.
+   jobs, except those waiting for a PMDB limit: they end and say how to continue.
+   A forced restart or host termination can interrupt any job.
    Closing the browser or disconnecting PMDB does not stop a running migration
    while the server process remains alive.
+
+### Behind a reverse proxy
+
+Connection attempts are limited to 20 per minute for each visitor, and 200 for all visitors together.
+For this the proxy must pass on the visitor's address, in nginx for example with:
+
+```nginx
+proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+```
+
+Otherwise all visitors share one limit. The header is only believed when it comes from this machine
+or a private network. Set `FORWARDED_ALLOW_IPS` if your proxy has another address.
+
+### Exports and results
 
 ZIP files may contain nested folders and split datasets. Resume points are read
 directly from `watched-playback` without a Trakt login. Empty exported datasets
@@ -115,11 +146,11 @@ are valid; missing data for a selected stage is reported as a failure.
 The interface reports completed, skipped and failed stages separately. Reaching
 100% means processing has ended; success also requires every selected stage to
 succeed. Partial failures preserve the export and preselect only failed or unrun
-stages for a manual retry. Review PMDB first: a failed stage may already have
-written some items, especially if an API response timed out. Writes are never
-retried automatically. API requests use a 5-second connection timeout and a
-30-second read timeout. Completed job results remain temporarily available for
-reconnection while the process is running. Each open tab reads progress independently.
+stages, which can then be repeated. The log names the items that failed by their
+TMDB ID. API requests use a 5-second connection timeout and a 30-second read timeout.
+Results remain available for 24 hours, or until the server restarts. If the server
+no longer has a migration, the page says so and shows the form again. Each open tab
+reads progress independently.
 
 ### Resume point outcomes
 
@@ -142,29 +173,28 @@ Repeating the same export will not change these threshold outcomes.
 
 ## Other scripts
 
-- `main.py`: core API/auth/migration implementation.
-- `debug.py`: utility that clears PublicMetaDb watch history entries.
+- `main.py`: core API/migration implementation.
+- `trakt_export.py`: reads the export ZIP for the command line tool.
+- `debug.py`: deletes the whole watch history of a PublicMetaDb account.
 
-Use `debug.py` carefully because it deletes watch history records from The PublicMetaDb.
+Use `debug.py` carefully: it also deletes plays that did not come from Trakt, and this cannot be
+undone. It shows how many plays there are and asks you to type `DELETE` first.
 
 ## Notes and current behavior
 
-- PublicMetaDb list creation for custom Trakt lists currently creates new PublicMetaDb lists as part of migration.
 - Mapping from Trakt IDs to TMDB IDs is attempted when TMDB IDs are missing.
 - Web migration progress and logs appear in the browser; console logging is configurable.
-- CLI authorization tokens are stored in `token.json` for reuse and refresh. Treat this file as sensitive since it contains OAuth tokens.
 
 ## Troubleshooting
 
 - Web connection errors:
 	- Check your PMDB key and reconnect after a server restart or session expiry.
 	- Open the exact public origin configured in `domain`; alternate hostnames fail the same-origin check.
-- CLI `401` or auth errors:
-	- Check `.env` values.
-	- Delete `token.json` and run again to re-authorize.
+- The CLI does not accept your key:
+	- Check `pmdb_api_key` in `.env`.
 - Items not migrating:
-	- Confirm those items exist in Trakt and are visible for the authenticated account.
-	- Check terminal output for PMDB API errors.
+	- Confirm those items are in your export.
+	- Check the log or the terminal output, which name each item that failed.
 - Dependency import errors:
 	- Re-activate your virtual environment.
 	- Reinstall packages with the correct file:
@@ -180,9 +210,10 @@ session immediately; a running migration keeps its credential until completion.
 Expired sessions are purged at least once per minute. State-changing requests
 require a same-origin custom header, and credentials are omitted from responses
 and redacted from job logs. Use one application worker because session and job
-state live in process memory.
+state live in process memory. Uploads are read only from a connected session, one
+at a time per account and two at a time in total.
 
-The CLI uses `.env` and `token.json` locally; never commit or share those files.
+The CLI uses `.env` locally; never commit or share this file.
 If a key was exposed on a previous deployment, revoke and replace it at its provider.
 Retained credentials use authenticated encryption with a random key generated
 for each process lifetime. Running-job registries and progress authorization use
@@ -207,8 +238,9 @@ Downloaded logs and the original ZIP on disk are outside this cleanup.
 
 GitHub Actions runs Python and browser regression tests, audits both dependency
 files with pip-audit, and scans Git history with Gitleaks using redacted output.
-It runs for main-branch pushes, pull requests and weekly; Dependabot proposes
-weekly dependency and Action updates. Actions are pinned to commit hashes and
+It runs for main-branch pushes, pull requests and weekly. Dependabot proposes
+weekly dependency and Action updates, but on a fork only after enabling it under
+Settings > Advanced Security > Dependabot version updates. Actions are pinned to commit hashes and
 workflow permissions are read-only. Check the workflow result before deployment;
 a scan cannot prove that the application is free of vulnerabilities.
 
@@ -230,5 +262,5 @@ Workers check cancellation and a six-hour lifetime before outbound requests,
 between stages and at processing checkpoints. This is cooperative: a request
 already sent may complete, and the deadline is not a hard process kill. Existing
 per-request timeouts still apply. Imported changes are not rolled back. Aborted
-jobs are unsuccessful and preserve the local export for manual review/retry.
+jobs are unsuccessful and preserve the local export, so they can be repeated.
 The session status displays remaining time and whether only results access remains.

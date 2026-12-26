@@ -3,7 +3,9 @@ import contextlib
 import io
 import json
 import os
+from pathlib import Path
 import queue
+import re
 import threading
 import unittest
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeout
@@ -105,9 +107,18 @@ class MigrationJobTests(unittest.TestCase):
         self.assertEqual(result["type"], "critical")
         self.assertFalse(result["success"])
         self.assertEqual(result["failed_steps"], ["sync_watchlist_choice", "sync_lists_choice", "sync_movie_resume_points_choice"])
-        self.assertEqual(result["steps"][1]["status"], "not-run")
+        self.assertEqual({row["option"]: row["status"] for row in result["steps"]}["sync_lists_choice"], "not-run")
         mocks["sync_lists"].assert_not_called()
         self.assertNotIn(KEY, json.dumps(result))
+
+    def test_stage_order_matches_the_page_and_protects_dropped_shows(self):
+        records, _, _ = self.run_job({"sync_watchlist_choice": True})
+        order = [row["id"] for row in records[-1]["steps"]]
+        script = (Path(webserver.__file__).parent / "static" / "app.js").read_text(encoding="utf-8")
+        self.assertEqual(order, re.findall(r'"([^"]+)"', re.search(r"MIGRATION_STAGE_IDS = \[(.*?)\]", script)[1]))
+        # Adding a show to a list un-drops it, and new lists can wait an hour for PMDB's limit.
+        self.assertLess(order.index("lists"), order.index("dropped-shows"))
+        self.assertLess(order.index("movie-history"), order.index("lists"))
 
     def test_fast_job_completed_before_events_connect_can_be_read_repeatedly(self):
         records, _, _ = self.run_job({"sync_show_resume_points_choice": True})
@@ -139,6 +150,41 @@ class MigrationJobTests(unittest.TestCase):
         with patch.object(webserver.time, "monotonic", return_value=1000 + webserver.COMPLETED_JOB_TTL):
             self.assertIsNone(webserver.get_completed_job("bounded-1"))
         self.assertEqual(len(webserver.completed_jobs), 0)
+
+    def test_page_can_ask_why_it_cannot_follow_a_job(self):
+        webserver.add_job("known-job", webserver.create_event_queue(), KEY)
+        self.addCleanup(webserver.sessions.clear)
+
+        def ask(job_id, key=None):
+            client = TestClient(webserver.app, base_url="https://migration.test")
+            if key:
+                client.cookies.set(webserver.session_cookie_name, webserver.sessions.create(key))
+            response = client.get(f"/migrate/{job_id}")
+            return response.status_code, response.json().get("running")
+
+        self.assertEqual(ask("lost-job"), (404, None))  # After a restart nobody has a session.
+        self.assertEqual(ask("lost-job", KEY), (404, None))
+        self.assertEqual(ask("known-job"), (401, None))
+        self.assertEqual(ask("known-job", "test-only-other-key"), (403, None))
+        self.assertEqual(ask("known-job", KEY), (200, True))
+        webserver.finish_job("known-job", {"type": "complete", "success": True})
+        self.assertEqual(ask("known-job", KEY), (200, False))
+
+    def test_progress_counts_never_push_messages_out_of_the_history(self):
+        events = webserver.create_event_queue()
+        webserver.enqueue_event(events, {"type": "log", "message": "early error"})
+        for step in range(1, 8):
+            for count in range(1000):
+                webserver.enqueue_event(events, {"type": "item_progress", "step": step, "completed": count})
+            webserver.enqueue_event(events, {"type": "progress", "step": step})
+        replayed = events.read_after(0)
+        self.assertEqual(replayed[0][1]["message"], "early error")
+        self.assertEqual([event["completed"] for _, event in replayed if event["type"] == "item_progress"], [999] * 7)
+        # A page that stayed connected still receives the newest count.
+        cursor = replayed[-1][0]
+        webserver.enqueue_event(events, {"type": "item_progress", "completed": 1})
+        webserver.enqueue_event(events, {"type": "item_progress", "completed": 2})
+        self.assertEqual([event["completed"] for _, event in events.read_after(cursor)], [2])
 
     def test_two_streams_receive_same_events_without_consuming_each_other(self):
         events = webserver.create_event_queue()
@@ -219,6 +265,18 @@ class MigrationJobTests(unittest.TestCase):
                 json={"trakt_data": {"user-profile": {"username": "fixture"}}})
         self.assertEqual(result.status_code, 503)
         create.assert_not_called()
+
+    def test_jobs_waiting_for_pmdb_leave_room_for_others(self):
+        def start_with_waiting_jobs(count):
+            webserver.running_jobs.clear()
+            for number in range(count):
+                webserver.add_job(str(number), queue.Queue(), "other-key-" + str(number))
+                webserver.get_running_job(str(number))["control"].waiting = True
+            with patch.object(webserver, "create_sync_job", return_value=("new", queue.Queue(), Mock())):
+                return self.client.post("/migrate", headers=HEADERS, json={"trakt_data": {}}).status_code
+        self.login()
+        self.assertEqual(start_with_waiting_jobs(webserver.MAX_ACTIVE_JOBS), 200)
+        self.assertEqual(start_with_waiting_jobs(webserver.MAX_JOBS), 503)
 
     def test_concurrent_requests_for_one_owner_start_only_one_job(self):
         entered_startup = threading.Event()
