@@ -24,7 +24,7 @@ from collections import OrderedDict, deque
 from requests import RequestException
 from process_security import harden_process
 from job_control import JobControl, MigrationStopped, bind, checkpoint, shutdown_requested, MAX_JOB_SECONDS
-from resource_limits import RequestLimits, RateBudget, MAX_ACTIVE_JOBS
+from resource_limits import RequestLimits, RateBudget, visitor_key, MAX_ACTIVE_JOBS
 
 sessions = SessionStore()
 
@@ -61,12 +61,18 @@ async def lifespan(app: FastAPI):
         completed_jobs.clear()
 
 app = FastAPI(lifespan=lifespan)
-app.add_middleware(RequestLimits)
 auth_budget = RateBudget()
 load_dotenv()
 public_origin = os.getenv("domain", "http://127.0.0.1:8000").rstrip("/")
 secure_cookies = urlsplit(public_origin).scheme == "https"
 session_cookie_name = "__Host-pmdb_session" if secure_cookies else "pmdb_session"
+
+def admit_upload(scope) -> str | None:
+    """Return the account of a session that may start a migration."""
+    token = Request(scope).cookies.get(session_cookie_name)
+    return sessions.owner(token) if sessions.status(token)["pmdb"] else None
+
+app.add_middleware(RequestLimits, admit=admit_upload)
 
 @app.middleware("http")
 async def protect_browser_requests(request: Request, call_next):
@@ -290,7 +296,7 @@ def get_server_status() -> server_status:
     
 @app.post("/pmdb/auth")
 def authenticate_pmdb_user(request: Request, response: Response, Authorization: str = Header(default=None)) -> dict:
-    if not auth_budget.allow():
+    if not auth_budget.allow(visitor_key(request.client.host if request.client else "")):
         raise HTTPException(status_code=429, detail="Too many connection attempts; retry in one minute",
                             headers={"Retry-After": "60"})
     scheme, _, api_key = (Authorization or "").partition(" ")

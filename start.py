@@ -8,6 +8,11 @@ import uvicorn
 from dotenv import load_dotenv
 
 
+# A reverse proxy normally runs on the same machine or private network. Only from there is the visitor
+# address in X-Forwarded-For believed; anyone else could write a false one.
+PRIVATE_NETWORKS = "127.0.0.0/8,::1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,fc00::/7"
+
+
 def main():
     project_root = Path(__file__).resolve().parent
     os.chdir(project_root)
@@ -24,7 +29,8 @@ def main():
     except ValueError:
         raise SystemExit("SERVER_PORT must be a port between 1 and 65535.") from None
     # Jobs and sessions share this process's memory; do not enable multiple workers.
-    uvicorn.run("webserver:app", host="0.0.0.0", port=port, workers=1, access_log=False)
+    uvicorn.run("webserver:app", host="0.0.0.0", port=port, workers=1, access_log=False,
+                forwarded_allow_ips=os.getenv("FORWARDED_ALLOW_IPS") or PRIVATE_NETWORKS)
 
 
 if __name__ == "__main__":
