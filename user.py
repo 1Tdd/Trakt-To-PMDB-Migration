@@ -3,7 +3,7 @@ import os
 import sys
 
 from main import (
-    build_sync_context, check_pmdb_token, sync_dropped_shows, sync_lists, sync_movie_watch_history,
+    PmdbUnavailable, build_sync_context, check_pmdb_token, sync_dropped_shows, sync_lists, sync_movie_watch_history,
     sync_resume_points, sync_show_watch_history, sync_watchlist,
 )
 from trakt_export import ExportError, read_export
@@ -31,8 +31,13 @@ def run_cli(arguments: list[str]) -> int:
     except ExportError as problem:
         print(problem)
         return 1
-    if not check_pmdb_token(pmdb_api_key):
-        print("PMDB did not accept the API key, or could not be reached. Nothing was imported.")
+    try:
+        accepted = check_pmdb_token(pmdb_api_key)
+    except PmdbUnavailable as problem:
+        print(f"{problem}, so the API key could not be checked. Nothing was imported.")
+        return 1
+    if not accepted:
+        print("PMDB does not accept this API key. Nothing was imported.")
         return 1
 
     # Lists come before dropped shows because adding a show to a PMDB list un-drops it.

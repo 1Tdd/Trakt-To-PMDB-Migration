@@ -25,7 +25,7 @@ if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(errors="replace")
 
 pmdb_api_url = "https://publicmetadb.com/api"
-version = "2.0.0"
+version = "2.0.1"
 userAgent = f"TraktMigration/{version}"
 
 REQUEST_TIMEOUT = (5, 30)
@@ -91,8 +91,8 @@ def log(message: str, ctx: SyncContext = None, level: str = "info", kind: str = 
             username = str(username).replace(secret, "[REDACTED]")
 
     def print_to_console():
-        print(f"{username}: [{level.upper()}] {message}")
-
+        # Without flush, a hosting panel that reads the output through a pipe shows nothing for a long time.
+        print(f"{username}: [{level.upper()}] {message}", flush=True)
 
     if event_queue and level.lower() != "verbose":
         try:
@@ -105,7 +105,7 @@ def log(message: str, ctx: SyncContext = None, level: str = "info", kind: str = 
     elif os.getenv("log_to_console", "false").lower() == "verbose":
         print_to_console()
     elif (os.getenv("domain", "").replace(" ", "") == "" or os.getenv("domain", "").lower() == "required_if_using_as_a_webserver_with_webserver.py"):
-        print(f"{username}: [{level.upper()}] {message}")
+        print_to_console()
 
 
 def report_item_progress(ctx: SyncContext, completed: int, total: int, message: str, force: bool = False) -> None:
@@ -298,23 +298,31 @@ def build_sync_context(pmdb_api_key: str, event_queue: queue.Queue = None, trakt
         trakt_profile=trakt_data.get("user-profile") if trakt_data else None,
     )
 
-def check_pmdb_token(token: str) -> bool:
-    global pmdb_api_url
+class PmdbUnavailable(Exception):
+    """PMDB did not say whether it accepts a key. The message is shown to the user, so it must not contain the key."""
 
+
+def check_pmdb_token(token: str) -> bool:
+    """Return whether PMDB accepts the key, or raise PmdbUnavailable when PMDB does not say."""
     url = pmdb_api_url + "/external/ratings"
     querystring = {"tmdb_id":"550","media_type":"movie"}
-    headers = {"Authorization": "Bearer " + token}
+    headers = {"Authorization": "Bearer " + token, "User-Agent": userAgent}
 
     try:
         response = requests.request("GET", url, headers=headers, params=querystring, timeout=20, allow_redirects=False)
-    except requests.RequestException:
-        log("PMDB validation request failed; sensitive details suppressed.", level="error")
-        return False
-
-    if not (response.status_code >= 200 and response.status_code < 300):
-        log(f"PMDB token validation failed: {response.status_code}", level="error")
-
-    return response.status_code >= 200 and response.status_code < 300
+    except requests.RequestException as error:
+        # requests reports most problems as ConnectionError and keeps the cause inside, for example NameResolutionError.
+        cause = getattr(error.args[0], "reason", None) if error.args else None
+        problem = f"PMDB did not answer ({type(cause or error).__name__})"
+    else:
+        if 200 <= response.status_code < 300:
+            return True
+        if response.status_code == 401:
+            log("PMDB does not accept the API key.", level="error")
+            return False
+        problem = f"PMDB answered with status {response.status_code}"
+    log(f"{problem}, so the API key could not be checked.", level="error")
+    raise PmdbUnavailable(problem)
 
 
 EPOCH = datetime.datetime(1970, 1, 1, tzinfo=datetime.timezone.utc)

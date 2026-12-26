@@ -129,6 +129,9 @@ class CliTests(CliTestCase):
         self.token_check.assert_not_called()
         self.token_check.return_value = False
         self.assertEqual(self.run_cli(), 1)
+        self.token_check.side_effect = user.PmdbUnavailable("PMDB answered with status 403")
+        self.assertEqual(self.run_cli(), 1)
+        self.assertIn("status 403", self.output.getvalue())
         self.assertEqual(self.called(), set())
 
     def test_failed_stage_is_named_and_the_others_still_run(self):

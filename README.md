@@ -189,6 +189,8 @@ undone. It shows how many plays there are and asks you to type `DELETE` first.
 
 - Web connection errors:
 	- Check your PMDB key and reconnect after a server restart or session expiry.
+	- If the sign-in box says that PMDB answered with status 403, PMDB or Cloudflare in front of it blocks
+	  the server that runs the website. The key itself may be fine.
 	- Open the exact public origin configured in `domain`; alternate hostnames fail the same-origin check.
 - The CLI does not accept your key:
 	- Check `pmdb_api_key` in `.env`.

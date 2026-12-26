@@ -6,7 +6,7 @@ const { test } = require('node:test');
 
 const source = fs.readFileSync(path.join(__dirname, '..', 'static', 'app.js'), 'utf8');
 const functionNames = ['resumeReviewRows', 'describeLogEntry', 'exportBasename', 'normaliseExportEntryName', 'matchesListExportEntry',
-    'migrationStartError', 'migrationPayload', 'filterSyncOptions', 'restoredMigrationProgress', 'migrationOutcome', 'isTerminalMigrationEvent', 'forgetMigration', 'waitingMessage', 'finalizeMigration', 'renderStageResults', 'clearPrivateLocalData', 'setPrivateDataExpiry', 'expirePrivateLocalData'];
+    'signInError', 'migrationStartError', 'migrationPayload', 'filterSyncOptions', 'restoredMigrationProgress', 'migrationOutcome', 'isTerminalMigrationEvent', 'forgetMigration', 'waitingMessage', 'finalizeMigration', 'renderStageResults', 'clearPrivateLocalData', 'setPrivateDataExpiry', 'expirePrivateLocalData'];
 const extracted = functionNames.map(name => {
     const match = source.match(new RegExp('^(?:async )?function ' + name + '\\([^]*?^}', 'm'));
     assert.ok(match, `The application exposes ${name}`);
@@ -397,6 +397,17 @@ test('dropped-only payload excludes profile, filename, notes and unrelated datas
         'hidden-dropped': [{type: 'show', note: 'private', show: {title: 'private', ids: {tmdb: 7, imdb: 'private'}}}]
     }});
     assert.deepEqual(JSON.parse(JSON.stringify(payload.trakt_data)), {'hidden-dropped': [{type:'show', show:{ids:{tmdb:7}}}]});
+});
+
+test('a failed sign-in says whether the key, PMDB or the website is the problem', () => {
+    const {context} = browserFixture();
+    assert.match(context.signInError(401, 'PMDB does not accept this API key'), /does not accept this key/);
+    assert.match(context.signInError(401, 'Missing or invalid API key'), /did not reach/);
+    assert.match(context.signInError(424, 'PMDB answered with status 403'), /status 403, .*key may be fine/);
+    assert.match(context.signInError(424), /PMDB could not be reached, .*key may be fine/);
+    assert.match(context.signInError(429), /Wait one minute/);
+    assert.match(context.signInError(503), /temporarily unavailable/);
+    assert.match(context.signInError(502), /status 502/);
 });
 
 test('migration admission failures explain the relevant recovery action', () => {

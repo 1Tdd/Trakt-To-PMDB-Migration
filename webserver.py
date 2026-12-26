@@ -4,7 +4,7 @@ from time import sleep
 import queue
 import threading
 from datetime import datetime
-from main import check_pmdb_token, sync_lists, sync_resume_points, sync_movie_watch_history, sync_show_watch_history, sync_dropped_shows, sync_watchlist, build_sync_context, version, REPEAT_HINT
+from main import PmdbUnavailable, check_pmdb_token, sync_lists, sync_resume_points, sync_movie_watch_history, sync_show_watch_history, sync_dropped_shows, sync_watchlist, build_sync_context, version, REPEAT_HINT
 from dotenv import load_dotenv
 from fastapi import FastAPI, Header, HTTPException, Response, status, Request
 from fastapi.staticfiles import StaticFiles
@@ -306,8 +306,13 @@ def authenticate_pmdb_user(request: Request, response: Response, Authorization: 
     scheme, _, api_key = (Authorization or "").partition(" ")
     if scheme.lower() != "bearer" or not api_key or len(api_key) > 4096:
         raise HTTPException(status_code=401, detail="Missing or invalid API key")
-    if not check_pmdb_token(api_key):
-        raise HTTPException(status_code=401, detail="Invalid PMDB API key or PMDB unavailable")
+    try:
+        accepted = check_pmdb_token(api_key)
+    except PmdbUnavailable as problem:
+        # 424 means that something this request depends on failed. A proxy may replace a 5xx answer with a page of its own.
+        raise HTTPException(status_code=424, detail=str(problem)) from None
+    if not accepted:
+        raise HTTPException(status_code=401, detail="PMDB does not accept this API key")
     sessions.revoke(request.cookies.get(session_cookie_name))
     try:
         token = sessions.create(api_key)

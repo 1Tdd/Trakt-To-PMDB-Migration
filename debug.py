@@ -1,7 +1,7 @@
 """Delete the whole watch history of a PMDB account, for example to start over: python debug.py"""
 import os
 
-from main import StageStopped, build_sync_context, call_pmdb, check_pmdb_token, read_pmdb_pages
+from main import PmdbUnavailable, StageStopped, build_sync_context, call_pmdb, check_pmdb_token, read_pmdb_pages
 
 
 def clear_watch_history() -> int:
@@ -9,8 +9,13 @@ def clear_watch_history() -> int:
     if not pmdb_api_key:
         print("Set pmdb_api_key in .env first.")
         return 1
-    if not check_pmdb_token(pmdb_api_key):
-        print("PMDB did not accept the API key, or could not be reached. Nothing was deleted.")
+    try:
+        accepted = check_pmdb_token(pmdb_api_key)
+    except PmdbUnavailable as problem:
+        print(f"{problem}, so the API key could not be checked. Nothing was deleted.")
+        return 1
+    if not accepted:
+        print("PMDB does not accept this API key. Nothing was deleted.")
         return 1
     context = build_sync_context(pmdb_api_key)
     try:

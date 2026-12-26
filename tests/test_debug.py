@@ -42,8 +42,9 @@ class ClearHistoryTests(unittest.TestCase):
     def test_nothing_is_asked_without_a_key_or_a_history(self):
         with patch.dict(os.environ, {"pmdb_api_key": ""}):
             self.assertEqual(self.run_tool()[0], 1)
-        with patch.object(debug, "check_pmdb_token", return_value=False):
-            self.assertEqual(self.run_tool()[0], 1)
+        for answer in ({"return_value": False}, {"side_effect": debug.PmdbUnavailable("PMDB answered with status 403")}):
+            with patch.object(debug, "check_pmdb_token", **answer):
+                self.assertEqual(self.run_tool()[0], 1)
         self.assertEqual(self.pmdb.requests, [])
         self.pmdb.plays = []
         self.assertEqual(self.run_tool()[0], 0)

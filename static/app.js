@@ -709,6 +709,19 @@ syncSubmitButton.addEventListener("click", async () => {
         .finally(() => { syncSubmitButton.disabled = false; });
 });
 
+function signInError(status, detail) {
+    switch (status) {
+        case 401: return detail === "Missing or invalid API key"
+            ? "Your key did not reach this website's server. A browser extension or a proxy may have removed it."
+            : "PMDB does not accept this key. Copy it again, or create a new one in PMDB under Settings → API.";
+        case 403: return "Request blocked. Open the configured migration website and try again.";
+        case 424: return `${detail || "PMDB could not be reached"}, so this website could not check your key. The key may be fine. Please try again later.`;
+        case 429: return "Too many connection attempts. Wait one minute and retry.";
+        case 503: return "The website is busy or temporarily unavailable. Please try again later.";
+        default: return `Connection failed (status ${status}). Please try again later.`;
+    }
+}
+
 function migrationStartError(status, detail) {
     if (status === 503) {
         if (detail === "Migration capacity reached; retry later") {
@@ -846,9 +859,8 @@ authSubmit.addEventListener("click", async () => {
             authDialog.close();
             location.reload();
         } else {
-            authError.textContent = response.status === 429
-                ? "Too many connection attempts. Wait one minute and retry."
-                : "Connection failed. Check your key and PMDB availability, then retry.";
+            const data = await response.json().catch(() => null);
+            authError.textContent = signInError(response.status, data?.detail);
         }
     } catch {
         authError.textContent = "Connection failed. Please try again.";
