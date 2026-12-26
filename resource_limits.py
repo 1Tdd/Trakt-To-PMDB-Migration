@@ -48,6 +48,7 @@ def capacity_for(memory_bytes):
 
 _memory = container_memory()
 MAX_BODY_BYTES, MAX_ACTIVE_JOBS = capacity_for(_memory[0] if _memory else 512 * MIB)
+MAX_JOBS = 4 * MAX_ACTIVE_JOBS  # Including the jobs that wait for a PMDB limit and do nothing meanwhile.
 # JSON expands into Python objects. Reserve 10x serialized bytes plus headroom.
 JSON_MEMORY_FACTOR = 10
 MEMORY_HEADROOM = 64 * MIB

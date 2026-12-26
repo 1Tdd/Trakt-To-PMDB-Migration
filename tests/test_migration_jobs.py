@@ -266,6 +266,18 @@ class MigrationJobTests(unittest.TestCase):
         self.assertEqual(result.status_code, 503)
         create.assert_not_called()
 
+    def test_jobs_waiting_for_pmdb_leave_room_for_others(self):
+        def start_with_waiting_jobs(count):
+            webserver.running_jobs.clear()
+            for number in range(count):
+                webserver.add_job(str(number), queue.Queue(), "other-key-" + str(number))
+                webserver.get_running_job(str(number))["control"].waiting = True
+            with patch.object(webserver, "create_sync_job", return_value=("new", queue.Queue(), Mock())):
+                return self.client.post("/migrate", headers=HEADERS, json={"trakt_data": {}}).status_code
+        self.login()
+        self.assertEqual(start_with_waiting_jobs(webserver.MAX_ACTIVE_JOBS), 200)
+        self.assertEqual(start_with_waiting_jobs(webserver.MAX_JOBS), 503)
+
     def test_concurrent_requests_for_one_owner_start_only_one_job(self):
         entered_startup = threading.Event()
         release_startup = threading.Event()

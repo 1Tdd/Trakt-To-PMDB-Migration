@@ -24,7 +24,7 @@ from collections import OrderedDict, deque
 from requests import RequestException
 from process_security import harden_process
 from job_control import JobControl, MigrationStopped, bind, checkpoint, shutdown_requested, MAX_JOB_SECONDS
-from resource_limits import RequestLimits, RateBudget, visitor_key, MAX_ACTIVE_JOBS
+from resource_limits import RequestLimits, RateBudget, visitor_key, MAX_ACTIVE_JOBS, MAX_JOBS
 
 sessions = SessionStore()
 
@@ -481,7 +481,9 @@ def start_data_migration(sync_options: sync_options, response: Response, pmdb_ap
         return {"success": True, "job_id": existing_jobs[0].get("job_id"), "events_url": f"/migrate/{existing_jobs[0].get('job_id')}/events", "message": "A migration job is already running for this PMDB account. Please wait for it to complete before starting a new one."}
     
     with jobs_lock:
-        if len(running_jobs) >= MAX_ACTIVE_JOBS:
+        # PMDB's hourly limits count for the whole server. Without this, a few waiting jobs would shut out everyone else.
+        active = sum(not job["control"].waiting for job in running_jobs)
+        if active >= MAX_ACTIVE_JOBS or len(running_jobs) >= MAX_JOBS:
             raise HTTPException(status_code=503, detail="Migration capacity reached; retry later")
     sync_context = None
     job_id = None

@@ -7,10 +7,31 @@ from urllib.parse import urlsplit
 import uvicorn
 from dotenv import load_dotenv
 
+from job_control import shutdown_requested
+
 
 # A reverse proxy normally runs on the same machine or private network. Only from there is the visitor
 # address in X-Forwarded-For believed; anyone else could write a false one.
 PRIVATE_NETWORKS = "127.0.0.0/8,::1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,fc00::/7"
+
+
+class Server(uvicorn.Server):
+    def handle_exit(self, sig, frame):
+        # uvicorn tells the app only after the last progress page is closed. A migration that waits for a
+        # PMDB limit must know at once, or an open page would hold up the restart for as long as it waits.
+        shutdown_requested.set()
+        super().handle_exit(sig, frame)
+
+
+def serve(**options):
+    """Do what uvicorn.run() does, with the server above."""
+    server = Server(uvicorn.Config("webserver:app", **options))
+    try:
+        server.run()
+    except KeyboardInterrupt:
+        pass
+    if not server.started:
+        raise SystemExit("The web server could not start.")
 
 
 def main():
@@ -29,8 +50,8 @@ def main():
     except ValueError:
         raise SystemExit("SERVER_PORT must be a port between 1 and 65535.") from None
     # Jobs and sessions share this process's memory; do not enable multiple workers.
-    uvicorn.run("webserver:app", host="0.0.0.0", port=port, workers=1, access_log=False,
-                forwarded_allow_ips=os.getenv("FORWARDED_ALLOW_IPS") or PRIVATE_NETWORKS)
+    serve(host="0.0.0.0", port=port, workers=1, access_log=False,
+          forwarded_allow_ips=os.getenv("FORWARDED_ALLOW_IPS") or PRIVATE_NETWORKS)
 
 
 if __name__ == "__main__":

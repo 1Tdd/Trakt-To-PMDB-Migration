@@ -236,7 +236,7 @@ class VisitorLimitTests(unittest.TestCase):
 
     def test_only_private_proxies_may_name_the_visitor(self):
         def run(environment):
-            with patch.dict(os.environ, {'domain': 'https://migration.test', **environment}), patch.object(start.uvicorn, 'run') as serve:
+            with patch.dict(os.environ, {'domain': 'https://migration.test', **environment}), patch.object(start, 'serve') as serve:
                 start.main()
             return serve.call_args.kwargs['forwarded_allow_ips']
         self.assertEqual(run({'FORWARDED_ALLOW_IPS': '198.51.100.7'}), '198.51.100.7')

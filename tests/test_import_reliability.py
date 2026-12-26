@@ -6,7 +6,7 @@ import threading
 import time
 import unittest
 from collections import Counter
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import job_control
 import main
@@ -332,6 +332,16 @@ class PauseTests(unittest.TestCase):
         job_control.pause(0.01)
         with self.assertRaisesRegex(job_control.MigrationStopped, "restarting"):
             job_control.pause(3600)
+
+    def test_only_a_long_wait_leaves_the_place_of_the_job_to_others(self):
+        for seconds, leaves_place in ((3600, True), (30, False)):
+            control, seen = job_control.JobControl(), []
+            control.cancelled = Mock(wait=lambda _: seen.append(control.waiting), is_set=lambda: bool(seen))
+            self.bound(control)
+            with self.assertRaises(job_control.MigrationStopped):
+                job_control.pause(seconds)
+            self.assertEqual(seen, [leaves_place])
+            self.assertFalse(control.waiting)
 
 
 class SharedSessionTests(unittest.TestCase):

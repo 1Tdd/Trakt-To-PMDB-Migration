@@ -18,6 +18,7 @@ class JobControl:
     def __init__(self, max_seconds=MAX_JOB_SECONDS):
         self.cancelled = threading.Event()
         self.deadline = time.monotonic() + max_seconds
+        self.waiting = False  # True during a long wait, when the job leaves its place to others.
 
     def check(self):
         if self.cancelled.is_set():
@@ -49,8 +50,12 @@ def pause(seconds):
         time.sleep(seconds)
         return
     end = time.monotonic() + seconds
-    while (remaining := end - time.monotonic()) > 0:
-        if remaining > LONG_WAIT_SECONDS and shutdown_requested.is_set():
-            raise MigrationStopped("Migration stopped because the server is restarting.")
-        control.cancelled.wait(min(remaining, 1))
-        control.check()
+    control.waiting = seconds > LONG_WAIT_SECONDS
+    try:
+        while (remaining := end - time.monotonic()) > 0:
+            if remaining > LONG_WAIT_SECONDS and shutdown_requested.is_set():
+                raise MigrationStopped("Migration stopped because the server is restarting.")
+            control.cancelled.wait(min(remaining, 1))
+            control.check()
+    finally:
+        control.waiting = False

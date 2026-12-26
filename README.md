@@ -36,9 +36,10 @@ is completed by repeating the unfinished stages.
 
 ### Limits and outages
 
-PMDB allows 10 new lists per hour. With more lists than that, the migration waits and continues by
-itself. It also waits out other rate limits and short outages. If PMDB stays unreachable, the stage
-ends and can be repeated. A request whose answer got lost is looked up in PMDB before it is sent again.
+PMDB allows 10 new lists per hour and counts them per IP address, so all visitors of a website share
+that limit. When it is reached, the migration waits and continues by itself. It also waits out other
+rate limits and short outages. If PMDB stays unreachable, the stage ends and can be repeated. A request
+whose answer got lost is looked up in PMDB before it is sent again.
 
 ## Planned
 
@@ -119,7 +120,8 @@ delete `token.json`: it still contains a Trakt login.
    and start the migration. No Trakt OAuth or cookie encryption key is required.
 5. Use Disconnect PMDB to invalidate your session. Sessions expire after one hour;
    a process restart also signs users out. A graceful shutdown waits for running
-   jobs, but a forced restart or host termination can interrupt them.
+   jobs, except those waiting for a PMDB limit: they end and say how to continue.
+   A forced restart or host termination can interrupt any job.
    Closing the browser or disconnecting PMDB does not stop a running migration
    while the server process remains alive.
 
