@@ -3,7 +3,9 @@ import contextlib
 import io
 import json
 import os
+from pathlib import Path
 import queue
+import re
 import threading
 import unittest
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeout
@@ -105,9 +107,18 @@ class MigrationJobTests(unittest.TestCase):
         self.assertEqual(result["type"], "critical")
         self.assertFalse(result["success"])
         self.assertEqual(result["failed_steps"], ["sync_watchlist_choice", "sync_lists_choice", "sync_movie_resume_points_choice"])
-        self.assertEqual(result["steps"][1]["status"], "not-run")
+        self.assertEqual({row["option"]: row["status"] for row in result["steps"]}["sync_lists_choice"], "not-run")
         mocks["sync_lists"].assert_not_called()
         self.assertNotIn(KEY, json.dumps(result))
+
+    def test_stage_order_matches_the_page_and_protects_dropped_shows(self):
+        records, _, _ = self.run_job({"sync_watchlist_choice": True})
+        order = [row["id"] for row in records[-1]["steps"]]
+        script = (Path(webserver.__file__).parent / "static" / "app.js").read_text(encoding="utf-8")
+        self.assertEqual(order, re.findall(r'"([^"]+)"', re.search(r"MIGRATION_STAGE_IDS = \[(.*?)\]", script)[1]))
+        # Adding a show to a list un-drops it, and new lists can wait an hour for PMDB's limit.
+        self.assertLess(order.index("lists"), order.index("dropped-shows"))
+        self.assertLess(order.index("movie-history"), order.index("lists"))
 
     def test_fast_job_completed_before_events_connect_can_be_read_repeatedly(self):
         records, _, _ = self.run_job({"sync_show_resume_points_choice": True})

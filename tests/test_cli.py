@@ -4,170 +4,177 @@ import json
 import os
 from pathlib import Path
 import tempfile
-import time
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import patch
+import zipfile
 
+import main
 import requests
 import user
+from fake_pmdb import FakePmdb
+from trakt_export import ExportError, read_export
+
+KEY = "test-only-pmdb-key"
+STAGES = ("sync_watchlist", "sync_lists", "sync_show_watch_history", "sync_movie_watch_history", "sync_dropped_shows", "sync_resume_points")
 
 
-def token(expired=False):
-    return {
-        "access_token": "test-only-trakt-access",
-        "token_type": "bearer",
-        "username": "test-user",
-        "created_at": int(time.time()) - (7200 if expired else 10),
-        "expires_in": 3600,
-        "refresh_token": "test-only-refresh",
-    }
+def rows(kind, count, first=1, **fields):
+    return [{"type": kind, **fields, kind: {"title": f"{kind} {number}", "ids": {"trakt": number, "tmdb": number}}}
+            for number in range(first, first + count)]
 
 
-class CliTests(unittest.TestCase):
+class CliTestCase(unittest.TestCase):
     def setUp(self):
-        self.previous_dir = Path.cwd()
-        self.temp_dir = tempfile.TemporaryDirectory(dir=Path(__file__).resolve().parents[2])
-        os.chdir(self.temp_dir.name)
-        self.addCleanup(self.restore_directory)
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.path = Path(folder.name) / "my export.zip"
         self.output = io.StringIO()
-        self.enter_context(contextlib.redirect_stdout(self.output))
-        self.enter_context(patch.dict(os.environ, {
-            "pmdb_api_key": "test-only-pmdb-key", "trakt_client": "test-only-client", "trakt_secret": "test-only-secret",
-        }))
-        self.refresh = self.enter_context(patch.object(user.requests, "post", side_effect=AssertionError("Unexpected network call")))
-        self.authorize = self.enter_context(patch.object(user, "code_authorize_user", return_value=None))
-        self.profile = self.enter_context(patch.object(user, "add_user_information", return_value=None))
-        self.stages = {}
-        for name in ("sync_watchlist", "sync_lists", "sync_show_watch_history", "sync_movie_watch_history", "sync_resume_points"):
-            self.stages[name] = self.enter_context(patch.object(user, name, return_value=True))
+        self.enter(contextlib.redirect_stdout(self.output))
+        # The domain comes from .env.example and must not silence the command line.
+        self.enter(patch.dict(os.environ, {"pmdb_api_key": KEY, "domain": "http://127.0.0.1:8000", "log_to_console": "false"}))
+        self.token_check = self.enter(patch.object(user, "check_pmdb_token", return_value=True))
 
-    def enter_context(self, manager):
+    def enter(self, manager):
         value = manager.__enter__()
         self.addCleanup(manager.__exit__, None, None, None)
         return value
 
-    def restore_directory(self):
-        os.chdir(self.previous_dir)
-        self.temp_dir.cleanup()
+    def write_zip(self, files):
+        with zipfile.ZipFile(self.path, "w") as archive:
+            for name, content in files.items():
+                archive.writestr(name, content if isinstance(content, (str, bytes)) else json.dumps(content))
+        return str(self.path)
 
-    def save_token(self, value):
-        Path("token.json").write_text(json.dumps(value), encoding="utf-8")
+    def run_cli(self, *answers, arguments=None):
+        with patch("builtins.input", side_effect=answers) as self.prompts:
+            return user.run_cli([str(self.path)] if arguments is None else arguments)
 
-    def test_cli_uses_current_context_and_resume_interfaces(self):
-        data = token()
-        self.save_token(data)
-        with patch("builtins.input", return_value="y"):
-            self.assertEqual(user.run_cli(), 0)
-        ctx = self.stages["sync_watchlist"].call_args.args[0]
-        self.assertEqual(ctx.pmdb_headers, {"Authorization": "Bearer test-only-pmdb-key"})
-        self.assertEqual(ctx.trakt_headers["Authorization"], "bearer test-only-trakt-access")
-        self.assertEqual(ctx.trakt_profile, {"username": "test-user"})
-        self.assertIsNone(ctx.trakt_data)
-        self.assertEqual(self.stages["sync_resume_points"].call_args_list[0].args, (ctx, "episodes"))
-        self.assertEqual(self.stages["sync_resume_points"].call_args_list[1].args, (ctx, "movies"))
-        self.authorize.assert_not_called()
-        self.refresh.assert_not_called()
 
-    def test_cli_runs_only_selected_stage(self):
-        self.save_token(token())
-        with patch("builtins.input", side_effect=["n", "n", "n", "n", "n", "y", "n"]):
-            self.assertEqual(user.run_cli(), 0)
-        for name, stage in self.stages.items():
-            if name != "sync_resume_points":
-                stage.assert_not_called()
-        self.assertEqual(self.stages["sync_resume_points"].call_count, 1)
-        self.assertEqual(self.stages["sync_resume_points"].call_args.args[1], "episodes")
+class ExportReaderTests(CliTestCase):
+    def test_folders_and_split_datasets_are_merged_like_on_the_website(self):
+        data = read_export(self.write_zip({
+            "trakt-user/user-profile.json": {"username": "someone"},
+            "trakt-user/watched/watched-history-1.json": rows("movie", 2),
+            "trakt-user\\watched\\watched-history-2.JSON": rows("movie", 1, first=3),
+            "trakt-user/watched-history-notes.txt": "not a dataset",
+            "trakt-user/watched-shows.json": [{"ignored": True}],
+            "trakt-user/lists-lists.json": [{"name": "A", "ids": {"trakt": 12}}, {"name": "B", "ids": {"trakt": 123}}, {"name": "C", "ids": {"trakt": 9}}],
+            "trakt-user/lists-list-12-1.json": rows("movie", 1),
+            "trakt-user/lists-list-12_2.json": rows("movie", 1, first=2),
+            "trakt-user/lists-list-123.json": [],
+        }))
+        self.assertEqual([row["movie"]["ids"]["tmdb"] for row in data["watched-history"]], [1, 2, 3])
+        self.assertEqual(data["user-profile"]["username"], "someone")
+        self.assertNotIn("watched-shows", data)
+        self.assertEqual([len(trakt_list["items"]) if "items" in trakt_list else None for trakt_list in data["lists-lists"]], [2, 0, None])
 
-    def test_failed_authentication_does_not_create_token_or_start_migration(self):
-        self.assertEqual(user.run_cli(), 1)
-        self.assertFalse(Path("token.json").exists())
-        for stage in self.stages.values():
-            stage.assert_not_called()
+    def test_unusable_files_are_explained(self):
+        cases = {
+            "supported Trakt datasets": {"user-profile.json": {"username": "someone"}},
+            "watched-history.json is not valid JSON": {"watched-history.json": "{oops"},
+            "watched-history.json does not have the expected format": {"watched-history.json": {"not": "a list"}},
+        }
+        for message, files in cases.items():
+            with self.subTest(message=message), self.assertRaisesRegex(ExportError, message):
+                read_export(self.write_zip(files))
+        self.path.write_bytes(b"not a zip")
+        with self.assertRaisesRegex(ExportError, "could not be opened as a ZIP"):
+            read_export(str(self.path))
+        with self.assertRaisesRegex(ExportError, "does not exist"):
+            read_export(str(self.path) + ".missing")
 
-    def test_failed_authentication_preserves_existing_invalid_cache(self):
-        Path("token.json").write_text("invalid-existing-cache", encoding="utf-8")
-        self.assertEqual(user.run_cli(), 1)
-        self.assertEqual(Path("token.json").read_text(encoding="utf-8"), "invalid-existing-cache")
 
-    def test_incomplete_authentication_is_not_persisted(self):
-        self.authorize.return_value = {"access_token": "test-only-incomplete"}
-        self.assertEqual(user.run_cli(), 1)
-        self.assertFalse(Path("token.json").exists())
+class CliTests(CliTestCase):
+    def setUp(self):
+        super().setUp()
+        self.stages = {name: self.enter(patch.object(user, name, return_value=True)) for name in STAGES}
+        self.write_zip({"user-profile.json": {"username": "someone"}, "lists-watchlist.json": rows("movie", 1)})
 
-    def test_missing_pmdb_key_stops_before_authorizing(self):
-        with patch.dict(os.environ, {"pmdb_api_key": ""}):
-            self.assertEqual(user.run_cli(), 1)
-        self.authorize.assert_not_called()
-        self.assertFalse(Path("token.json").exists())
+    def called(self):
+        return {name for name, stage in self.stages.items() if stage.called}
 
-    def test_valid_cache_reused_without_network(self):
-        data = token()
-        self.save_token(data)
-        self.assertEqual(user.check_for_existing_token(), data)
-        self.refresh.assert_not_called()
+    def test_everything_is_imported_from_the_export(self):
+        self.assertEqual(self.run_cli("y"), 0)
+        self.assertEqual(self.called(), set(STAGES) - {"sync_dropped_shows"})
+        context = self.stages["sync_watchlist"].call_args.args[0]
+        self.assertEqual(context.pmdb_headers, {"Authorization": "Bearer " + KEY})
+        self.assertEqual(len(context.trakt_data["lists-watchlist"]), 1)
+        self.assertEqual([call.args for call in self.stages["sync_resume_points"].call_args_list], [(context, "episodes"), (context, "movies")])
 
-    def test_malformed_cache_rejected_without_network(self):
-        for value in ({}, [], {**token(), "created_at": "invalid"}, {**token(), "expires_in": float("nan")}):
-            with self.subTest(value_type=type(value).__name__):
-                self.save_token(value)
-                self.assertIsNone(user.check_for_existing_token())
-        self.refresh.assert_not_called()
+    def test_dropped_shows_are_offered_only_when_exported(self):
+        self.write_zip({"hidden-dropped.json": rows("show", 1)})
+        self.assertEqual(self.run_cli("yes"), 0)
+        self.stages["sync_dropped_shows"].assert_called_once()
 
-    def test_refresh_is_bounded_and_failure_does_not_log_provider_body(self):
-        old = token(expired=True)
-        self.save_token(old)
-        self.refresh.side_effect = None
-        self.refresh.return_value = Mock(status_code=401, text="test-only-secret test-only-trakt-access")
-        self.assertIsNone(user.check_for_existing_token())
-        self.assertEqual(self.refresh.call_args.kwargs["timeout"], user.TOKEN_REFRESH_TIMEOUT)
-        self.assertFalse(self.refresh.call_args.kwargs["allow_redirects"])
-        self.assertEqual(json.loads(Path("token.json").read_text()), old)
-        self.assertNotIn("test-only-secret", self.output.getvalue())
-        self.assertNotIn("test-only-trakt-access", self.output.getvalue())
+    def test_only_selected_stages_run(self):
+        self.assertEqual(self.run_cli("n", "n", "n", "Y ", "n", "n", "n"), 0)
+        self.assertEqual(self.called(), {"sync_movie_watch_history"})
+        self.assertEqual(self.run_cli("n", *["n"] * 6), 0)
+        self.assertIn("Nothing selected.", self.output.getvalue())
 
-    def test_refresh_timeout_is_safe_and_preserves_cache(self):
-        old = token(expired=True)
-        self.save_token(old)
-        self.refresh.side_effect = requests.Timeout("test-only-secret")
-        self.assertIsNone(user.check_for_existing_token())
-        self.assertEqual(json.loads(Path("token.json").read_text()), old)
-        self.assertNotIn("test-only-secret", self.output.getvalue())
+    def test_path_can_be_typed_with_quotes(self):
+        self.assertEqual(self.run_cli(f' "{self.path}" ', "y", arguments=[]), 0)
+        self.stages["sync_watchlist"].assert_called_once()
 
-    def test_refresh_profile_failure_preserves_cache(self):
-        old = token(expired=True)
-        self.save_token(old)
-        self.refresh.side_effect = None
-        response = Mock(status_code=200)
-        response.json.return_value = {key: value for key, value in token().items() if key != "username"}
-        self.refresh.return_value = response
-        self.assertIsNone(user.check_for_existing_token())
-        self.assertEqual(json.loads(Path("token.json").read_text()), old)
+    def test_nothing_starts_without_key_export_or_accepted_key(self):
+        with patch.dict(os.environ, {"pmdb_api_key": " "}):
+            self.assertEqual(self.run_cli(), 1)
+        self.assertEqual(self.run_cli(arguments=["missing.zip"]), 1)
+        self.token_check.assert_not_called()
+        self.token_check.return_value = False
+        self.assertEqual(self.run_cli(), 1)
+        self.assertEqual(self.called(), set())
 
-    def test_successful_refresh_is_saved_only_after_profile_validation(self):
-        self.save_token(token(expired=True))
-        updated = {**token(), "access_token": "test-only-new-access"}
-        response = Mock(status_code=200)
-        response.json.return_value = {key: value for key, value in updated.items() if key != "username"}
-        self.refresh.side_effect = None
-        self.refresh.return_value = response
-        self.profile.return_value = updated
-        with patch("builtins.input", return_value="y"):
-            self.assertEqual(user.run_cli(), 0)
-        self.assertEqual(json.loads(Path("token.json").read_text()), updated)
-        self.authorize.assert_not_called()
-
-    def test_cli_reports_failed_stage_with_nonzero_exit(self):
-        self.save_token(token())
+    def test_failed_stage_is_named_and_the_others_still_run(self):
         self.stages["sync_watchlist"].return_value = False
-        with patch("builtins.input", return_value="y"):
-            self.assertEqual(user.run_cli(), 1)
+        self.assertEqual(self.run_cli("y"), 1)
+        self.stages["sync_lists"].assert_called_once()
+        self.assertIn("Not fully imported: watchlist.", self.output.getvalue())
 
-    def test_cli_suppresses_sensitive_stage_exception_details(self):
-        self.save_token(token())
-        self.stages["sync_watchlist"].side_effect = requests.Timeout("test-only-pmdb-key")
-        with patch("builtins.input", return_value="y"):
-            self.assertEqual(user.run_cli(), 1)
-        self.assertNotIn("test-only-pmdb-key", self.output.getvalue())
+    def test_unexpected_errors_do_not_reveal_details(self):
+        self.stages["sync_watchlist"].side_effect = requests.Timeout(KEY)
+        self.assertEqual(self.run_cli("y"), 1)
+        self.assertNotIn(KEY, self.output.getvalue())
+
+    def test_interrupting_explains_how_to_continue(self):
+        self.stages["sync_lists"].side_effect = KeyboardInterrupt
+        self.assertEqual(self.run_cli("y"), 1)
+        self.assertIn("Run the same command again to continue", self.output.getvalue())
+
+
+class CliImportTests(CliTestCase):
+    """Run the real stages against the fake PMDB."""
+
+    def setUp(self):
+        super().setUp()
+        self.pmdb = FakePmdb()
+        self.enter(patch.object(main, "session", self.pmdb))
+        self.enter(patch.object(main, "pause", self.pmdb.sleep))
+
+    def test_large_export_arrives_completely_and_only_once(self):
+        watched_at = "2024-01-01T12:00:00.000Z"
+        episodes = [{**row, "type": "episode", "episode": {"season": 1, "number": number}} for number in (1, 2)
+                    for row in rows("show", 125, watched_at=watched_at)]
+        self.write_zip({
+            "watched-history-1.json": rows("movie", 250, watched_at=watched_at),
+            "watched-history-2.json": rows("movie", 250, watched_at="2025-01-01T12:00:00.000Z") + episodes,
+            "lists-watchlist.json": rows("movie", 250),
+            "lists-lists.json": [{"name": "Long", "privacy": "public", "ids": {"trakt": 5}}],
+            "lists-list-5.json": rows("show", 250),
+            "watched-playback.json": rows("movie", 60, progress=40),
+        })
+        for _ in range(2):
+            self.assertEqual(self.run_cli("y"), 0, self.output.getvalue())
+            self.assertEqual(len(self.pmdb.plays), 750)
+            self.assertEqual(sorted((row["name"], row["is_public"], len(self.pmdb.items[row["id"]])) for row in self.pmdb.lists),
+                             [("Long", True, 250), ("Watchlist", False, 250)])
+            self.assertEqual(len(self.pmdb.resume), 60)
+
+    def test_problems_are_printed_even_with_the_example_configuration(self):
+        self.write_zip({"lists-watchlist.json": rows("movie", 2)})
+        self.pmdb.fault = lambda method, path, body: 400 if (body or {}).get("tmdb_id") == 2 else None
+        self.assertEqual(self.run_cli("n", "y", *["n"] * 5), 1)
+        self.assertIn("Watchlist: could not add movie TMDB 2 (status 400).", self.output.getvalue())
 
 
 if __name__ == "__main__":

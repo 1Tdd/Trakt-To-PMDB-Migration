@@ -1,8 +1,12 @@
-"""Cooperative cancellation and lifetime limits, isolated per worker thread."""
+"""Cooperative cancellation, waiting and lifetime limits, isolated per worker thread."""
+import math
 import threading
 import time
 
 MAX_JOB_SECONDS = 6 * 60 * 60
+LONG_WAIT_SECONDS = 60
+# Set while the server stops: jobs may finish, but a long wait must not hold up a restart.
+shutdown_requested = threading.Event()
 _worker = threading.local()
 
 
@@ -29,4 +33,24 @@ def bind(control):
 def checkpoint():
     control = getattr(_worker, "control", None)
     if control:
+        control.check()
+
+
+def seconds_left():
+    """Remaining lifetime of the current job; unlimited outside the web server."""
+    control = getattr(_worker, "control", None)
+    return control.deadline - time.monotonic() if control else math.inf
+
+
+def pause(seconds):
+    """Wait inside a job without outliving its cancellation, its deadline or a server stop."""
+    control = getattr(_worker, "control", None)
+    if control is None:
+        time.sleep(seconds)
+        return
+    end = time.monotonic() + seconds
+    while (remaining := end - time.monotonic()) > 0:
+        if remaining > LONG_WAIT_SECONDS and shutdown_requested.is_set():
+            raise MigrationStopped("Migration stopped because the server is restarting.")
+        control.cancelled.wait(min(remaining, 1))
         control.check()

@@ -4,7 +4,7 @@ from time import sleep
 import queue
 import threading
 from datetime import datetime
-from main import check_pmdb_token, sync_lists, sync_resume_points, sync_movie_watch_history, sync_show_watch_history, sync_dropped_shows, sync_watchlist, build_sync_context, version
+from main import check_pmdb_token, sync_lists, sync_resume_points, sync_movie_watch_history, sync_show_watch_history, sync_dropped_shows, sync_watchlist, build_sync_context, version, REPEAT_HINT
 from dotenv import load_dotenv
 from fastapi import FastAPI, Header, HTTPException, Response, status, Request
 from fastapi.staticfiles import StaticFiles
@@ -23,11 +23,9 @@ import time
 from collections import OrderedDict, deque
 from requests import RequestException
 from process_security import harden_process
-from job_control import JobControl, MigrationStopped, bind, checkpoint, MAX_JOB_SECONDS
+from job_control import JobControl, MigrationStopped, bind, checkpoint, shutdown_requested, MAX_JOB_SECONDS
 from resource_limits import RequestLimits, RateBudget, MAX_ACTIVE_JOBS
 
-# Define SIGTERM handler
-shutdown_requested = threading.Event()
 sessions = SessionStore()
 
 async def purge_expired_sessions():
@@ -153,7 +151,6 @@ def release_job_memory(sync_context) -> None:
     """Drop large job-owned objects and return free arenas to libc when supported."""
     sync_context.trakt_data = None
     sync_context.pmdb_headers = None
-    sync_context.trakt_headers = None
     sync_context.event_queue = None
     sync_context.trakt_profile = None
     gc.collect()
@@ -280,8 +277,6 @@ class server_status(BaseModel):
 
 @app.get("/status")
 def get_server_status() -> server_status:
-    global trakt_api_url, userAgent
-
     returnDict = {
         "status": "ok",
         "version": version,
@@ -359,11 +354,13 @@ def stop_and_disconnect(request: Request, response: Response):
 def migrate_data(sync_context: dict, sync_options: dict, event_queue: queue.Queue, job_id: str) -> None:
     job = get_running_job(job_id)
     bind(job["control"] if job else JobControl())
+    # Keep this order in step with MIGRATION_STAGE_IDS in app.js. PMDB allows few new lists per hour, so lists
+    # wait until the history is in. They stay ahead of dropped shows: adding a show to a list un-drops it.
     stages = [
         ("watchlist", "sync_watchlist_choice", "watchlist", lambda: sync_watchlist(sync_context), "lists-watchlist"),
-        ("lists", "sync_lists_choice", "lists", lambda: sync_lists(sync_context), "lists-lists"),
         ("show-history", "sync_show_watch_history_choice", "show watch history", lambda: sync_show_watch_history(sync_context), None),
         ("movie-history", "sync_movie_watch_history_choice", "movie watch history", lambda: sync_movie_watch_history(sync_context), "watched-history"),
+        ("lists", "sync_lists_choice", "lists", lambda: sync_lists(sync_context), "lists-lists"),
         ("dropped-shows", "sync_dropped_shows_choice", "dropped shows", lambda: sync_dropped_shows(sync_context), "hidden-dropped"),
         ("show-resume", "sync_show_resume_points_choice", "show resume points", lambda: sync_resume_points(sync_context, "episodes"), None),
         ("movie-resume", "sync_movie_resume_points_choice", "movie resume points", lambda: sync_resume_points(sync_context, "movies"), "watched-playback"),
@@ -382,9 +379,9 @@ def migrate_data(sync_context: dict, sync_options: dict, event_queue: queue.Queu
                 try:
                     stage_status = "completed" if execute() is True else "failed"
                 except RequestException:
-                    # A timed-out write may already have been applied upstream. Never retry it automatically.
+                    # Stages handle connection problems themselves; this keeps an unforeseen one from ending the job.
                     stage_status = "failed"
-                    enqueue_event(event_queue, {"type": "log", "level": "error", "message": f"The {label} request failed or timed out. Review PMDB before retrying this stage."})
+                    enqueue_event(event_queue, {"type": "log", "level": "error", "message": f"The {label} request failed or timed out. {REPEAT_HINT}"})
             result = {**current_stage, "status": stage_status}
             results.append(result)
             if release_key:
@@ -396,7 +393,7 @@ def migrate_data(sync_context: dict, sync_options: dict, event_queue: queue.Queu
         checkpoint()
         failed_steps = [item["option"] for item in results if item["status"] == "failed"]
         terminal_event = {"type": "complete", "success": not failed_steps,
-                          "message": "Migration complete" if not failed_steps else "Migration finished with failed stages. Review the summary before retrying.",
+                          "message": "Migration complete" if not failed_steps else "Migration finished with failed stages. Repeat them to continue: items already in PMDB are skipped.",
                           "step": len(stages), "progress": 100, "steps": results, "failed_steps": failed_steps}
         enqueue_event(event_queue, terminal_event)
     except Exception as exc:
@@ -410,7 +407,7 @@ def migrate_data(sync_context: dict, sync_options: dict, event_queue: queue.Queu
                 results.append({"id": stage_id, "option": option, "name": label, "step": step,
                                 "status": "not-run" if sync_options.get(option) else "skipped"})
         terminal_event = {"type": "critical", "success": False,
-                          "message": (str(exc) + " Review PMDB before retrying; in-flight writes may have completed.") if isinstance(exc, MigrationStopped) else "Migration aborted. Review the completed stages and PMDB before retrying.",
+                          "message": (str(exc) if isinstance(exc, MigrationStopped) else "Migration aborted.") + " Repeat the unfinished stages to continue: items already in PMDB are skipped.",
                           "steps": results,
                           "failed_steps": [item["option"] for item in results if item["status"] in {"failed", "not-run"}]}
         enqueue_event(event_queue, terminal_event)

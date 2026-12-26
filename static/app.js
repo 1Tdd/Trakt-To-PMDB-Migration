@@ -923,7 +923,8 @@ window.addEventListener("pagehide", () => {
     isPageUnloading = true;
 });
 
-const MIGRATION_STAGE_IDS = ["watchlist", "lists", "show-history", "movie-history", "dropped-shows", "show-resume", "movie-resume"];
+// Same order as the stages in webserver.py: progress events refer to them by number.
+const MIGRATION_STAGE_IDS = ["watchlist", "show-history", "movie-history", "lists", "dropped-shows", "show-resume", "movie-resume"];
 
 function renderStageResults(results, activeStep = null) {
     const finished = new Map(results.map(result => [result.id, result]));

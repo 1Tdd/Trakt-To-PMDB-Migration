@@ -6,6 +6,7 @@ from unittest.mock import Mock, patch
 
 import requests
 import main
+from fake_pmdb import FakePmdb
 
 
 def response(status=200, data=None):
@@ -40,6 +41,16 @@ class MigrationEngineTests(unittest.TestCase):
         self.network_patch = patch.object(main, "session")
         self.session = self.network_patch.start()
         self.addCleanup(self.network_patch.stop)
+        pause_patch = patch.object(main, "pause")
+        pause_patch.start()
+        self.addCleanup(pause_patch.stop)
+
+    def use_fake_pmdb(self):
+        """Replace the mock with a working PMDB, for code that reads before it writes."""
+        pmdb = FakePmdb()
+        for method in ("get", "post", "put"):
+            getattr(self.session, method).side_effect = getattr(pmdb, method)
+        return pmdb
 
     def test_exported_resume_points_import_both_media_types_without_oauth(self):
         data = [movie_playback(1), episode_playback(1, season=0), movie_playback(2), episode_playback(2)]
@@ -56,13 +67,10 @@ class MigrationEngineTests(unittest.TestCase):
         self.assertEqual(episode_items[0]["position_ms"], 500000)
         self.assertEqual([item["media_type"] for item in calls[1].kwargs["json"]["items"]], ["movie", "movie"])
 
-    def test_empty_exported_playback_never_falls_back_to_trakt(self):
-        for headers in (None, {"Authorization": "test-only-trakt-token"}):
-            with self.subTest(oauth=bool(headers)):
-                ctx = context({"watched-playback": []})
-                ctx.trakt_headers = headers
-                self.assertTrue(main.sync_resume_points(ctx, "movies"))
-                self.assertTrue(main.sync_resume_points(ctx, "episodes"))
+    def test_empty_exported_playback_is_success_without_requests(self):
+        ctx = context({"watched-playback": []})
+        self.assertTrue(main.sync_resume_points(ctx, "movies"))
+        self.assertTrue(main.sync_resume_points(ctx, "episodes"))
         self.session.get.assert_not_called()
         self.session.post.assert_not_called()
 
@@ -71,19 +79,12 @@ class MigrationEngineTests(unittest.TestCase):
         self.session.get.assert_not_called()
         self.session.post.assert_not_called()
 
-    def test_missing_playback_without_oauth_fails_explicitly(self):
+    def test_missing_playback_fails_explicitly(self):
         self.assertFalse(main.sync_resume_points(context(), "movies"))
         self.session.get.assert_not_called()
         self.session.post.assert_not_called()
 
-    def test_resume_points_keep_cli_oauth_fallback(self):
-        ctx = context()
-        ctx.trakt_headers = {"Authorization": "test-only-trakt-token"}
-        self.session.get.return_value = response(data=[movie_playback()])
-        self.session.post.return_value = response(data={"summary": {"saved": 1}})
-        self.assertTrue(main.sync_resume_points(ctx, "movies"))
-        self.assertEqual(self.session.get.call_args.args[0], main.trakt_api_url + "/sync/playback/movies")
-        self.session.post.assert_called_once()
+
 
     def test_resume_batching_and_failure_are_reported(self):
         ctx = context({"watched-playback": [movie_playback(index) for index in range(1, 112)]})
@@ -109,12 +110,14 @@ class MigrationEngineTests(unittest.TestCase):
         self.assertEqual([item["position_ms"] for item in payload], [15800, 20000, 800000])
         self.assertIn("1 saved, 1 ignored", json.dumps(list(ctx.event_queue.queue)))
 
-    def test_single_resume_accepts_expected_policy_outcomes_only(self):
+    def test_resume_batch_accepts_expected_policy_outcomes_only(self):
         for action in ("saved", "ignored", "completed", "rejected", None):
             with self.subTest(action=action):
-                self.session.post.return_value = response(data={"action": action})
-                self.assertEqual(main.submit_resume_point_to_pmdb(context(), movie_playback()),
-                                 action in {"saved", "ignored", "completed"})
+                ctx = context()
+                self.session.post.return_value = response(data={"results": [{"action": action}]})
+                expected = action in {"saved", "ignored", "completed"}
+                self.assertEqual(main.submit_resume_point_batch_to_pmdb(ctx, [episode_playback()]), expected)
+                self.assertEqual("resume point of show TMDB 100 S1E1" in json.dumps(list(ctx.event_queue.queue)), not expected)
 
     def test_resume_incomplete_or_error_responses_never_pass(self):
         cases = [None, {}, {"results": []}, {"results": [None]},
@@ -139,7 +142,7 @@ class MigrationEngineTests(unittest.TestCase):
 
     def test_special_episode_season_zero_is_preserved(self):
         self.session.post.return_value = response(data={"success": True})
-        self.assertTrue(main.submit_watched_timestamp_to_pmdb(context(), 100, "tv", "2026-01-01T12:00:00Z", season=0, episode=1))
+        self.assertTrue(main.submit_play(context(), main.Play("tv", 100, 0, 1, "2026-01-01T12:00:00Z")))
         body = self.session.post.call_args.kwargs["json"]
         self.assertEqual(body["season"], 0)
         self.assertEqual(body["episode"], 1)
@@ -148,7 +151,7 @@ class MigrationEngineTests(unittest.TestCase):
         ctx = context()
         ctx.migration_step = 3
         ctx.migration_stage = "show_history"
-        self.session.post.return_value = response(data={"success": True})
+        self.use_fake_pmdb()
         item = {**episode_playback(1, season=0), "watched_at": "2026-01-01T12:00:00Z"}
         self.assertTrue(main.submit_exported_history_to_pmdb(ctx, "episode", [item]))
         self.assertEqual(self.session.post.call_args.kwargs["json"]["season"], 0)
@@ -167,20 +170,21 @@ class MigrationEngineTests(unittest.TestCase):
         self.session.get.return_value = response(data={"results": [{"tmdb_id": 456}]})
         self.session.post.return_value = response(data={"success": True})
         item = {"type": "movie", "movie": {"ids": {"trakt": 123}}}
-        self.assertTrue(main.add_to_pmdb_list(context(), "synthetic-list", item))
+        items, unusable = main.identify_list_items(context(), [item], "Fixture")
+        self.assertEqual((items, unusable), ([("movie", 456)], 0))
         self.assertNotIn("json", self.session.get.call_args.kwargs)
         self.assertEqual(self.session.get.call_args.kwargs["params"], {"id_type": "trakt", "id_value": 123, "media_type": "movie"})
+        self.assertTrue(main.add_to_pmdb_list(context(), "synthetic-list", *items[0], "Fixture"))
         self.assertEqual(self.session.post.call_args.kwargs["json"]["tmdb_id"], 456)
 
     def test_unresolved_mappings_fail_without_writes_for_all_import_paths(self):
-        ctx = context()
         movie = {"type": "movie", "movie": {"ids": {"trakt": 123}}}
-        show = {"show": {"ids": {"trakt": 456}}, "seasons": []}
-        cases = [lambda: main.add_to_pmdb_list(ctx, "synthetic-list", movie),
-                 lambda: main.submit_history_movie_to_pmdb(ctx, movie),
-                 lambda: main.submit_history_show_to_pmdb(ctx, show),
-                 lambda: main.submit_exported_history_to_pmdb(ctx, "movie", [movie]),
-                 lambda: main.submit_dropped_shows_to_pmdb(ctx, [show])]
+        show = {"type": "show", "show": {"ids": {"trakt": 456}}}
+        episode = {**episode_playback(), "show": {"ids": {"trakt": 456}}}
+        ctx = context({"lists-watchlist": [movie, show], "watched-history": [movie, episode], "hidden-dropped": [show],
+                       "lists-lists": [{"name": "Fixture", "items": [movie]}]})
+        cases = [lambda: main.sync_watchlist(ctx), lambda: main.sync_lists(ctx), lambda: main.sync_dropped_shows(ctx),
+                 lambda: main.sync_movie_watch_history(ctx), lambda: main.sync_show_watch_history(ctx)]
         for index, run in enumerate(cases):
             with self.subTest(path=index):
                 self.session.reset_mock()
@@ -199,11 +203,11 @@ class MigrationEngineTests(unittest.TestCase):
         self.session.post.assert_not_called()
 
     def test_watchlist_returns_failure_if_any_item_fails(self):
-        self.session.get.return_value = response(data={"items": [{"type": "watchlist", "id": "synthetic-list"}]})
-        self.session.post.side_effect = [response(data={"success": True}), response(status=503)]
+        pmdb = self.use_fake_pmdb()
+        pmdb.fault = lambda method, path, body: 400 if body and body.get("tmdb_id") == 1 else None
         ctx = context({"lists-watchlist": [{"type": "movie", "movie": {"ids": {"tmdb": index}}} for index in (1, 2)]})
         self.assertFalse(main.sync_watchlist(ctx))
-        self.assertEqual(self.session.post.call_count, 2)
+        self.assertEqual([item["tmdb_id"] for items in pmdb.items.values() for item in items], [2])
 
     def test_watchlist_lookup_failure_does_not_write_items_to_none_id(self):
         self.session.get.return_value = response(status=503)
@@ -211,12 +215,12 @@ class MigrationEngineTests(unittest.TestCase):
         self.assertFalse(main.sync_watchlist(ctx))
         self.session.post.assert_not_called()
 
-    def test_empty_custom_list_items_do_not_fetch_trakt(self):
-        self.session.post.return_value = response(data={"success": True, "item": {"id": "synthetic-list"}})
-        ctx = context({"lists-lists": [{"name": "Synthetic list", "items": []}]})
-        self.assertTrue(main.sync_lists(ctx))
-        self.session.get.assert_not_called()
-        self.session.post.assert_called_once()
+    def test_empty_custom_list_is_created_once(self):
+        pmdb = self.use_fake_pmdb()
+        for _ in range(2):
+            self.assertTrue(main.sync_lists(context({"lists-lists": [{"name": "Synthetic list", "items": []}]})))
+        self.assertEqual(pmdb.list_contents("Synthetic list"), [[]])
+        self.assertEqual(len(pmdb.sent("POST")), 1)
 
     def test_missing_custom_list_items_fail_before_creating_list(self):
         self.assertFalse(main.sync_lists(context({"lists-lists": [{"name": "Synthetic list"}]})))
@@ -230,11 +234,11 @@ class MigrationEngineTests(unittest.TestCase):
         self.session.get.assert_not_called()
         self.session.post.assert_not_called()
 
-    def test_missing_history_does_not_call_unauthenticated_trakt(self):
+    def test_missing_history_is_failure_without_requests(self):
         self.assertFalse(main.sync_movie_watch_history(context()))
         self.assertFalse(main.sync_show_watch_history(context()))
         self.session.get.assert_not_called()
-        self.session.request.assert_not_called()
+        self.session.post.assert_not_called()
 
     def test_date_sorting_accepts_missing_naive_aware_and_malformed_values(self):
         values = [None, "2026-01-01T12:00:00", "2026-01-01T13:00:00+01:00", "not-a-date", 123]
