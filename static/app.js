@@ -999,7 +999,7 @@ const eventsUrl = localStorage.getItem("events_url");
 if (eventsUrl) {
     mark_form_as_hidden();
     const storedPercent = localStorage.getItem("migration_progress_percent");
-    updateProgressBar(restoredMigrationProgress(storedPercent, localStorage.getItem("migration_progress")));
+    updateProgressBar(Math.round(restoredMigrationProgress(storedPercent, localStorage.getItem("migration_progress"))));
     let stageResults = [];
     try { stageResults = JSON.parse(localStorage.getItem("migration_steps") || "[]"); } catch {}
     if (!Array.isArray(stageResults)) stageResults = [];
