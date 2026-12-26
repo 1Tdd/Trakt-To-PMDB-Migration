@@ -2,6 +2,7 @@ import contextlib
 import io
 import os
 import queue
+import signal
 import unittest
 from unittest.mock import Mock, patch
 
@@ -125,6 +126,45 @@ class SecurityTests(unittest.TestCase):
             self.assertFalse(main.check_pmdb_token(FAKE_KEY))
         self.assertNotIn(FAKE_KEY, output.getvalue())
 
+    def test_key_check_tells_a_refused_key_from_an_unreachable_pmdb(self):
+        def check(**answer):
+            with patch("main.requests.request", **answer) as request, contextlib.redirect_stdout(io.StringIO()) as output:
+                try:
+                    result = main.check_pmdb_token(FAKE_KEY)
+                except main.PmdbUnavailable as problem:
+                    result = str(problem)
+            self.assertNotIn(FAKE_KEY, output.getvalue())
+            self.assertEqual(request.call_args.kwargs["headers"]["User-Agent"], main.userAgent)
+            return result
+        self.assertIs(check(return_value=Mock(status_code=200)), True)
+        self.assertIs(check(return_value=Mock(status_code=401)), False)
+        for status in (301, 403, 429, 500):
+            self.assertEqual(check(return_value=Mock(status_code=status)), f"PMDB answered with status {status}")
+        for error, name in ((main.requests.exceptions.SSLError(FAKE_KEY), "SSLError"),
+                            (main.requests.exceptions.ReadTimeout(), "ReadTimeout"),
+                            (main.requests.exceptions.ConnectionError(Mock(reason=ZeroDivisionError(FAKE_KEY))), "ZeroDivisionError")):
+            self.assertEqual(check(side_effect=error), f"PMDB did not answer ({name})")
+
+    def test_sign_in_says_why_it_failed(self):
+        def sign_in(**answer):
+            with patch.object(webserver, "check_pmdb_token", **answer):
+                response = self.client.post("/pmdb/auth", headers={**HEADERS, "Authorization": "Bearer " + FAKE_KEY})
+            self.assertNotIn("set-cookie", response.headers)
+            return response.status_code, response.json()["detail"]
+        self.assertEqual(sign_in(return_value=False), (401, "PMDB does not accept this API key"))
+        self.assertEqual(sign_in(side_effect=main.PmdbUnavailable("PMDB answered with status 403")),
+                         (424, "PMDB answered with status 403"))
+        # app.js recognizes this text: it means that something removed the key on its way.
+        without_key = self.client.post("/pmdb/auth", headers=HEADERS)
+        self.assertEqual((without_key.status_code, without_key.json()["detail"]), (401, "Missing or invalid API key"))
+
+    def test_console_shows_log_lines_at_once(self):
+        for settings in ({"log_to_console": "true"}, {"log_to_console": "false", "domain": ""}):
+            console = Mock(wraps=io.StringIO())
+            with patch.dict(main.os.environ, settings), contextlib.redirect_stdout(console):
+                main.log("PMDB answered with status 403")
+            console.flush.assert_called()
+
     def test_credentials_are_redacted_in_job_logs(self):
         events = queue.Queue()
         ctx = main.build_sync_context(FAKE_KEY, events, {"user-profile": {"username": "test"}})
@@ -167,11 +207,25 @@ class SecurityTests(unittest.TestCase):
         self.assertNotIn(FAKE_KEY, response.text + output.getvalue())
 
     def test_boot_uses_assigned_port_and_one_worker(self):
-        with patch.dict(os.environ, {"domain": "https://migration.test", "SERVER_PORT": "43123"}), patch.object(start.uvicorn, "run") as run:
+        with patch.dict(os.environ, {"domain": "https://migration.test", "SERVER_PORT": "43123"}), patch.object(start, "serve") as run:
             start.main()
         self.assertEqual(run.call_args.kwargs["port"], 43123)
         self.assertEqual(run.call_args.kwargs["host"], "0.0.0.0")
         self.assertEqual(run.call_args.kwargs["workers"], 1)
+
+    def test_stop_signal_is_announced_while_pages_are_still_open(self):
+        self.addCleanup(webserver.shutdown_requested.clear)
+        self.addCleanup(signal.signal, signal.SIGINT, signal.signal(signal.SIGINT, signal.default_int_handler))
+        server = start.Server(start.uvicorn.Config("webserver:app", log_config=None))
+        with self.assertRaises(KeyboardInterrupt), server.capture_signals():  # uvicorn raises it again at its end.
+            signal.raise_signal(signal.SIGINT)
+            self.assertTrue(webserver.shutdown_requested.is_set())
+            self.assertTrue(server.should_exit)
+
+    def test_a_failed_start_is_reported_to_the_caller(self):
+        with patch.object(start.Server, "run"), self.assertRaises(SystemExit) as failure:
+            start.serve(log_config=None)
+        self.assertTrue(failure.exception.code)
 
     def test_boot_rejects_public_http_and_invalid_ports(self):
         for domain, port in (("http://migration.test", "8000"), ("https://migration.test", "0")):

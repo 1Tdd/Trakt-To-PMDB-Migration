@@ -4,7 +4,7 @@ from time import sleep
 import queue
 import threading
 from datetime import datetime
-from main import check_pmdb_token, sync_lists, sync_resume_points, sync_movie_watch_history, sync_show_watch_history, sync_dropped_shows, sync_watchlist, build_sync_context, version
+from main import PmdbUnavailable, check_pmdb_token, sync_lists, sync_resume_points, sync_movie_watch_history, sync_show_watch_history, sync_dropped_shows, sync_watchlist, build_sync_context, version, REPEAT_HINT
 from dotenv import load_dotenv
 from fastapi import FastAPI, Header, HTTPException, Response, status, Request
 from fastapi.staticfiles import StaticFiles
@@ -23,11 +23,9 @@ import time
 from collections import OrderedDict, deque
 from requests import RequestException
 from process_security import harden_process
-from job_control import JobControl, MigrationStopped, bind, checkpoint, MAX_JOB_SECONDS
-from resource_limits import RequestLimits, RateBudget, MAX_ACTIVE_JOBS
+from job_control import JobControl, MigrationStopped, bind, checkpoint, shutdown_requested, MAX_JOB_SECONDS
+from resource_limits import RequestLimits, RateBudget, visitor_key, MAX_ACTIVE_JOBS, MAX_JOBS
 
-# Define SIGTERM handler
-shutdown_requested = threading.Event()
 sessions = SessionStore()
 
 async def purge_expired_sessions():
@@ -63,12 +61,18 @@ async def lifespan(app: FastAPI):
         completed_jobs.clear()
 
 app = FastAPI(lifespan=lifespan)
-app.add_middleware(RequestLimits)
 auth_budget = RateBudget()
 load_dotenv()
 public_origin = os.getenv("domain", "http://127.0.0.1:8000").rstrip("/")
 secure_cookies = urlsplit(public_origin).scheme == "https"
 session_cookie_name = "__Host-pmdb_session" if secure_cookies else "pmdb_session"
+
+def admit_upload(scope) -> str | None:
+    """Return the account of a session that may start a migration."""
+    token = Request(scope).cookies.get(session_cookie_name)
+    return sessions.owner(token) if sessions.status(token)["pmdb"] else None
+
+app.add_middleware(RequestLimits, admit=admit_upload)
 
 @app.middleware("http")
 async def protect_browser_requests(request: Request, call_next):
@@ -104,9 +108,10 @@ jobs_lock = threading.Lock()  # Lock to synchronize access to the running_jobs l
 # Keep the existing-job check and registration atomic across concurrent requests.
 # This lock is separate because a newly started worker also acquires jobs_lock.
 job_start_lock = threading.Lock()
-# Keep only safe terminal summaries so a fast job can be inspected after reconnect.
-COMPLETED_JOB_TTL = 10 * 60
-MAX_COMPLETED_JOBS = 32
+# Keep only safe terminal summaries, as long as browsers keep the export: a migration can take hours,
+# so people come back for the result later.
+COMPLETED_JOB_TTL = 24 * 60 * 60
+MAX_COMPLETED_JOBS = 128
 completed_jobs = OrderedDict()
 server_start_time = datetime.now()
 
@@ -126,6 +131,9 @@ class ReplayEventQueue(queue.Queue):
             self._put(item)
             self.unfinished_tasks += 1
             self.sequence += 1
+            # Later readers only need the latest count. Dropping older ones keeps room for errors and warnings.
+            if self.history and all(event.get("type") == "item_progress" for event in (item, self.history[-1][1])):
+                self.history.pop()
             self.history.append((self.sequence, item))
             self.not_empty.notify()
 
@@ -153,7 +161,6 @@ def release_job_memory(sync_context) -> None:
     """Drop large job-owned objects and return free arenas to libc when supported."""
     sync_context.trakt_data = None
     sync_context.pmdb_headers = None
-    sync_context.trakt_headers = None
     sync_context.event_queue = None
     sync_context.trakt_profile = None
     gc.collect()
@@ -280,8 +287,6 @@ class server_status(BaseModel):
 
 @app.get("/status")
 def get_server_status() -> server_status:
-    global trakt_api_url, userAgent
-
     returnDict = {
         "status": "ok",
         "version": version,
@@ -295,14 +300,19 @@ def get_server_status() -> server_status:
     
 @app.post("/pmdb/auth")
 def authenticate_pmdb_user(request: Request, response: Response, Authorization: str = Header(default=None)) -> dict:
-    if not auth_budget.allow():
+    if not auth_budget.allow(visitor_key(request.client.host if request.client else "")):
         raise HTTPException(status_code=429, detail="Too many connection attempts; retry in one minute",
                             headers={"Retry-After": "60"})
     scheme, _, api_key = (Authorization or "").partition(" ")
     if scheme.lower() != "bearer" or not api_key or len(api_key) > 4096:
         raise HTTPException(status_code=401, detail="Missing or invalid API key")
-    if not check_pmdb_token(api_key):
-        raise HTTPException(status_code=401, detail="Invalid PMDB API key or PMDB unavailable")
+    try:
+        accepted = check_pmdb_token(api_key)
+    except PmdbUnavailable as problem:
+        # 424 means that something this request depends on failed. A proxy may replace a 5xx answer with a page of its own.
+        raise HTTPException(status_code=424, detail=str(problem)) from None
+    if not accepted:
+        raise HTTPException(status_code=401, detail="PMDB does not accept this API key")
     sessions.revoke(request.cookies.get(session_cookie_name))
     try:
         token = sessions.create(api_key)
@@ -359,11 +369,13 @@ def stop_and_disconnect(request: Request, response: Response):
 def migrate_data(sync_context: dict, sync_options: dict, event_queue: queue.Queue, job_id: str) -> None:
     job = get_running_job(job_id)
     bind(job["control"] if job else JobControl())
+    # Keep this order in step with MIGRATION_STAGE_IDS in app.js. PMDB allows few new lists per hour, so lists
+    # wait until the history is in. They stay ahead of dropped shows: adding a show to a list un-drops it.
     stages = [
         ("watchlist", "sync_watchlist_choice", "watchlist", lambda: sync_watchlist(sync_context), "lists-watchlist"),
-        ("lists", "sync_lists_choice", "lists", lambda: sync_lists(sync_context), "lists-lists"),
         ("show-history", "sync_show_watch_history_choice", "show watch history", lambda: sync_show_watch_history(sync_context), None),
         ("movie-history", "sync_movie_watch_history_choice", "movie watch history", lambda: sync_movie_watch_history(sync_context), "watched-history"),
+        ("lists", "sync_lists_choice", "lists", lambda: sync_lists(sync_context), "lists-lists"),
         ("dropped-shows", "sync_dropped_shows_choice", "dropped shows", lambda: sync_dropped_shows(sync_context), "hidden-dropped"),
         ("show-resume", "sync_show_resume_points_choice", "show resume points", lambda: sync_resume_points(sync_context, "episodes"), None),
         ("movie-resume", "sync_movie_resume_points_choice", "movie resume points", lambda: sync_resume_points(sync_context, "movies"), "watched-playback"),
@@ -382,9 +394,9 @@ def migrate_data(sync_context: dict, sync_options: dict, event_queue: queue.Queu
                 try:
                     stage_status = "completed" if execute() is True else "failed"
                 except RequestException:
-                    # A timed-out write may already have been applied upstream. Never retry it automatically.
+                    # Stages handle connection problems themselves; this keeps an unforeseen one from ending the job.
                     stage_status = "failed"
-                    enqueue_event(event_queue, {"type": "log", "level": "error", "message": f"The {label} request failed or timed out. Review PMDB before retrying this stage."})
+                    enqueue_event(event_queue, {"type": "log", "level": "error", "message": f"The {label} request failed or timed out. {REPEAT_HINT}"})
             result = {**current_stage, "status": stage_status}
             results.append(result)
             if release_key:
@@ -396,12 +408,12 @@ def migrate_data(sync_context: dict, sync_options: dict, event_queue: queue.Queu
         checkpoint()
         failed_steps = [item["option"] for item in results if item["status"] == "failed"]
         terminal_event = {"type": "complete", "success": not failed_steps,
-                          "message": "Migration complete" if not failed_steps else "Migration finished with failed stages. Review the summary before retrying.",
+                          "message": "Migration complete" if not failed_steps else "Migration finished with failed stages. Repeat them to continue: items already in PMDB are skipped.",
                           "step": len(stages), "progress": 100, "steps": results, "failed_steps": failed_steps}
         enqueue_event(event_queue, terminal_event)
     except Exception as exc:
         # Exception text and tracebacks may contain upstream credentials or request data.
-        print("Migration failed; sensitive exception details suppressed.")
+        print(f"Migration failed ({type(exc).__name__}); sensitive exception details suppressed.")
         if current_stage:
             results = [item for item in results if item["step"] != current_stage["step"]]
             results.append({**current_stage, "status": "failed" if sync_options.get(current_stage["option"]) else "skipped"})
@@ -410,7 +422,7 @@ def migrate_data(sync_context: dict, sync_options: dict, event_queue: queue.Queu
                 results.append({"id": stage_id, "option": option, "name": label, "step": step,
                                 "status": "not-run" if sync_options.get(option) else "skipped"})
         terminal_event = {"type": "critical", "success": False,
-                          "message": (str(exc) + " Review PMDB before retrying; in-flight writes may have completed.") if isinstance(exc, MigrationStopped) else "Migration aborted. Review the completed stages and PMDB before retrying.",
+                          "message": (str(exc) if isinstance(exc, MigrationStopped) else "Migration aborted.") + " Repeat the unfinished stages to continue: items already in PMDB are skipped.",
                           "steps": results,
                           "failed_steps": [item["option"] for item in results if item["status"] in {"failed", "not-run"}]}
         enqueue_event(event_queue, terminal_event)
@@ -474,7 +486,9 @@ def start_data_migration(sync_options: sync_options, response: Response, pmdb_ap
         return {"success": True, "job_id": existing_jobs[0].get("job_id"), "events_url": f"/migrate/{existing_jobs[0].get('job_id')}/events", "message": "A migration job is already running for this PMDB account. Please wait for it to complete before starting a new one."}
     
     with jobs_lock:
-        if len(running_jobs) >= MAX_ACTIVE_JOBS:
+        # PMDB's hourly limits count for the whole server. Without this, a few waiting jobs would shut out everyone else.
+        active = sum(not job["control"].waiting for job in running_jobs)
+        if active >= MAX_ACTIVE_JOBS or len(running_jobs) >= MAX_JOBS:
             raise HTTPException(status_code=503, detail="Migration capacity reached; retry later")
     sync_context = None
     job_id = None
@@ -560,6 +574,24 @@ def stream_sync_job(job_id: str, pmdb_api_key: str, request: Request, session_ow
                 await asyncio.sleep(0.1)
 
     return StreamingResponse(event_generator(), media_type="text/event-stream", headers={"X-Accel-Buffering": "no"})
+
+
+@app.get("/migrate/{job_id}")
+def migrate_job_status(job_id: str, request: Request) -> dict:
+    """Tell a page why its event stream was refused, which EventSource cannot.
+
+    An unknown job is reported without a session too: after a restart nobody has one, and job IDs cannot be guessed.
+    """
+    job = get_running_job(job_id)
+    known = job or get_completed_job(job_id)
+    if known is None:
+        raise HTTPException(status_code=404, detail="Job not found")
+    owner = sessions.owner(request.cookies.get(session_cookie_name))
+    if owner is None:
+        raise HTTPException(status_code=401, detail="Not authenticated with PMDB")
+    if not hmac.compare_digest(owner, known["owner_digest"]):
+        raise HTTPException(status_code=403, detail="Forbidden: This job belongs to another PMDB account")
+    return {"running": job is not None}
 
 
 @app.get("/migrate/{job_id}/events")
