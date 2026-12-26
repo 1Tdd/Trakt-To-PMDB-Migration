@@ -408,7 +408,7 @@ def migrate_data(sync_context: dict, sync_options: dict, event_queue: queue.Queu
         enqueue_event(event_queue, terminal_event)
     except Exception as exc:
         # Exception text and tracebacks may contain upstream credentials or request data.
-        print("Migration failed; sensitive exception details suppressed.")
+        print(f"Migration failed ({type(exc).__name__}); sensitive exception details suppressed.")
         if current_stage:
             results = [item for item in results if item["step"] != current_stage["step"]]
             results.append({**current_stage, "status": "failed" if sync_options.get(current_stage["option"]) else "skipped"})

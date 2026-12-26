@@ -3,6 +3,8 @@ import io
 import json
 import os
 from pathlib import Path
+import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -88,7 +90,8 @@ class CliTests(CliTestCase):
     def setUp(self):
         super().setUp()
         self.stages = {name: self.enter(patch.object(user, name, return_value=True)) for name in STAGES}
-        self.write_zip({"user-profile.json": {"username": "someone"}, "lists-watchlist.json": rows("movie", 1)})
+        self.write_zip({"user-profile.json": {"username": "someone"}, "lists-watchlist.json": rows("movie", 1),
+                        "watched-history.json": [], "lists-lists.json": [], "watched-playback.json": []})
 
     def called(self):
         return {name for name, stage in self.stages.items() if stage.called}
@@ -101,10 +104,13 @@ class CliTests(CliTestCase):
         self.assertEqual(len(context.trakt_data["lists-watchlist"]), 1)
         self.assertEqual([call.args for call in self.stages["sync_resume_points"].call_args_list], [(context, "episodes"), (context, "movies")])
 
-    def test_dropped_shows_are_offered_only_when_exported(self):
-        self.write_zip({"hidden-dropped.json": rows("show", 1)})
+    def test_only_datasets_in_the_export_are_offered(self):
+        self.write_zip({"hidden-dropped.json": rows("show", 1), "lists-lists.json": []})
         self.assertEqual(self.run_cli("yes"), 0)
-        self.stages["sync_dropped_shows"].assert_called_once()
+        self.assertEqual(self.called(), {"sync_dropped_shows", "sync_lists"})
+        self.assertIn("Import everything (lists, dropped shows)?", self.prompts.call_args.args[0])
+        self.assertIn("Not in this export: watchlist, show watch history, movie watch history, show resume points, movie resume points.",
+                      self.output.getvalue())
 
     def test_only_selected_stages_run(self):
         self.assertEqual(self.run_cli("n", "n", "n", "Y ", "n", "n", "n"), 0)
@@ -135,6 +141,14 @@ class CliTests(CliTestCase):
         self.stages["sync_watchlist"].side_effect = requests.Timeout(KEY)
         self.assertEqual(self.run_cli("y"), 1)
         self.assertNotIn(KEY, self.output.getvalue())
+        self.assertIn("Migration failed (Timeout)", self.output.getvalue())
+
+    def test_names_the_console_cannot_show_do_not_stop_an_import(self):
+        # Output redirected to a file on Windows, for example, cannot hold every character.
+        code = "import main; main.log('List \\u65e5\\u672c: 1 added.'); print('still running')"
+        result = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=30, cwd=Path(main.__file__).parent,
+                                env={**os.environ, "log_to_console": "true", "PYTHONIOENCODING": "ascii", "PYTHONUTF8": "0"})
+        self.assertEqual((result.returncode, result.stdout.splitlines()), (0, ["SYSTEM: [INFO] List ??: 1 added.", "still running"]), result.stderr)
 
     def test_interrupting_explains_how_to_continue(self):
         self.stages["sync_lists"].side_effect = KeyboardInterrupt
@@ -173,7 +187,7 @@ class CliImportTests(CliTestCase):
     def test_problems_are_printed_even_with_the_example_configuration(self):
         self.write_zip({"lists-watchlist.json": rows("movie", 2)})
         self.pmdb.fault = lambda method, path, body: 400 if (body or {}).get("tmdb_id") == 2 else None
-        self.assertEqual(self.run_cli("n", "y", *["n"] * 5), 1)
+        self.assertEqual(self.run_cli("y"), 1)
         self.assertIn("Watchlist: could not add movie TMDB 2 (status 400).", self.output.getvalue())
 
 

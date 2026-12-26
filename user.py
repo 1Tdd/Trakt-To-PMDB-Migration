@@ -36,18 +36,19 @@ def run_cli(arguments: list[str]) -> int:
         return 1
 
     # Lists come before dropped shows because adding a show to a PMDB list un-drops it.
-    stages = [
-        ("watchlist", sync_watchlist),
-        ("show watch history", sync_show_watch_history),
-        ("movie watch history", sync_movie_watch_history),
-        ("lists", sync_lists),
-        ("dropped shows", sync_dropped_shows),
-        ("show resume points", lambda context: sync_resume_points(context, "episodes")),
-        ("movie resume points", lambda context: sync_resume_points(context, "movies")),
+    available = [
+        ("lists-watchlist", "watchlist", sync_watchlist),
+        ("watched-history", "show watch history", sync_show_watch_history),
+        ("watched-history", "movie watch history", sync_movie_watch_history),
+        ("lists-lists", "lists", sync_lists),
+        ("hidden-dropped", "dropped shows", sync_dropped_shows),
+        ("watched-playback", "show resume points", lambda context: sync_resume_points(context, "episodes")),
+        ("watched-playback", "movie resume points", lambda context: sync_resume_points(context, "movies")),
     ]
-    if data.get("hidden-dropped") is None:
-        # Trakt often leaves this dataset out; only the website can pick dropped shows by title.
-        stages = [stage for stage in stages if stage[0] != "dropped shows"]
+    stages = [(name, run) for dataset, name, run in available if dataset in data]
+    missing = [name for dataset, name, _ in available if dataset not in data]
+    if missing:
+        print(f"Not in this export: {', '.join(missing)}.")
     if not confirm(f"Import everything ({', '.join(name for name, _ in stages)})? (y/n): "):
         stages = [stage for stage in stages if confirm(f"Import your {stage[0]}? (y/n): ")]
     if not stages:
@@ -63,9 +64,9 @@ def run_cli(arguments: list[str]) -> int:
     except KeyboardInterrupt:
         print("\nStopped. " + REPEAT_HINT)
         return 1
-    except Exception:
-        # The exception text may contain request data.
-        print("Migration failed; sensitive error details suppressed. " + REPEAT_HINT)
+    except Exception as problem:
+        # Only the type: the text may contain request data.
+        print(f"Migration failed ({type(problem).__name__}); sensitive error details suppressed. {REPEAT_HINT}")
         return 1
     if failed:
         print(f"Not fully imported: {', '.join(failed)}. {REPEAT_HINT}")

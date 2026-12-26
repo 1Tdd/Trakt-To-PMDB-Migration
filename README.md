@@ -100,11 +100,11 @@ Without a path, the script asks for it. You can then either:
 	- Show watch history
 	- Movie watch history
 	- Lists
-	- Dropped shows, if the export lists them (only the website can pick them by title)
+	- Dropped shows (only the website can pick them by title if the export does not list them)
 	- Show resume points
 	- Movie resume points
 
-Run the same command again to continue after an error.
+Only areas that the export contains are offered. Run the same command again to continue after an error.
 
 Versions before 2.0.0 logged in to Trakt instead. Trakt's API now returns only the first 100 entries
 to such a request, so larger libraries were silently cut short. If you used one of those versions,

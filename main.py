@@ -4,6 +4,7 @@ import math
 import os
 import queue
 import re
+import sys
 import time
 from collections import Counter, namedtuple
 from dataclasses import dataclass, field
@@ -18,6 +19,10 @@ from job_control import LONG_WAIT_SECONDS, checkpoint, pause, seconds_left
 
 # Load environment variables from .env file
 load_dotenv()
+
+# A list name with characters the console cannot show must not end a migration.
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(errors="replace")
 
 pmdb_api_url = "https://publicmetadb.com/api"
 version = "2.0.0"
