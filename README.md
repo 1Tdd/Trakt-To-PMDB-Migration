@@ -13,7 +13,8 @@ It has its own version numbers, starting at 2.0.0.
 ## What it Migrates
 
 - Watchlist
-- Dropped shows from an explicit dropped-show dataset or shows selected by title from the export
+- Dropped shows. Trakt's export does not list them, so the website shows the series you have not finished
+  and you select the ones you dropped
 - Custom Trakt lists
 - Movie and Show watch history
 - Resume points (progress) for movies and shows
@@ -101,7 +102,7 @@ Without a path, the script asks for it. You can then either:
 	- Show watch history
 	- Movie watch history
 	- Lists
-	- Dropped shows (only the website can pick them by title if the export does not list them)
+	- Dropped shows (only if the export lists them; otherwise select them on the website)
 	- Show resume points
 	- Movie resume points
 

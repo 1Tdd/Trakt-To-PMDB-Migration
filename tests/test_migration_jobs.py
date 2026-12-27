@@ -132,6 +132,21 @@ class MigrationJobTests(unittest.TestCase):
             self.assertNotIn(KEY, response.text)
         self.assertEqual(webserver.completed_jobs["finished-job"]["terminal_event"], records[-1])
 
+    def test_final_summary_counts_the_items_of_each_stage(self):
+        def import_lists(context):
+            first = main.report_totals(context, "First list", 2, 1, 0)
+            return main.report_totals(context, "Second list", 1, 0, 1) and first
+
+        options = {"sync_watchlist_choice": True, "sync_lists_choice": True, "sync_dropped_shows_choice": True}
+        records, _, _ = self.run_job(options, {
+            "sync_lists": {"side_effect": import_lists},
+            "sync_dropped_shows": {"side_effect": lambda context: main.report_totals(context, "Dropped shows", 2, 3, 0)},
+        })
+        self.assertEqual({row["id"]: row["totals"] for row in records[-1]["steps"] if "totals" in row},
+                         {"lists": {"added": 3, "present": 1, "failed": 1}, "dropped-shows": {"added": 2, "present": 3, "failed": 0}})
+        self.login()
+        self.assertIn('"totals": {"added": 2, "present": 3, "failed": 0}', self.client.get("/migrate/finished-job/events").text)
+
     def test_completed_result_is_owned_and_retains_no_plaintext_credentials(self):
         self.run_job({"sync_watchlist_choice": True})
         self.assertNotIn(KEY, json.dumps(webserver.completed_jobs))

@@ -279,6 +279,15 @@ class ListTests(ReliabilityTest):
         self.pmdb.dropped = [7]
         self.assertTrue(self.run_stage(main.sync_dropped_shows, hidden_dropped=[entry("show", 7), entry("show", 8)]))
         self.assertEqual(self.pmdb.dropped, [7, 8])
+        self.assertIn("Dropped shows: 1 added, 1 already in PMDB, 0 not imported.", self.messages("info"))
+
+    def test_refused_dropped_show_is_counted_and_does_not_block_the_others(self):
+        self.pmdb.fault = lambda method, path, body: 400 if body and body["tmdb_id"] == 7 else None
+        rows = [entry("show", 7), {"type": "show", "show": {"ids": {}}}, entry("show", 8)]
+        self.assertFalse(self.run_stage(main.sync_dropped_shows, hidden_dropped=rows))
+        self.assertEqual(self.pmdb.dropped, [8])
+        self.assertIn("Could not mark show TMDB 7 as dropped (status 400)", self.messages("error"))
+        self.assertIn("Dropped shows: 1 added, 0 already in PMDB, 2 not imported.", self.messages("error"))
 
 
 class WaitingTests(ReliabilityTest):
