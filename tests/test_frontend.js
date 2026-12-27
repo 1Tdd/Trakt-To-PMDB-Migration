@@ -5,7 +5,7 @@ const vm = require('node:vm');
 const { test } = require('node:test');
 
 const source = fs.readFileSync(path.join(__dirname, '..', 'static', 'app.js'), 'utf8');
-const functionNames = ['resumeReviewRows', 'describeLogEntry', 'exportBasename', 'normaliseExportEntryName', 'matchesListExportEntry',
+const functionNames = ['droppedShowChoices', 'filterDroppedTitles', 'resumeReviewRows', 'describeLogEntry', 'exportBasename', 'normaliseExportEntryName', 'matchesListExportEntry',
     'signInError', 'migrationStartError', 'migrationPayload', 'filterSyncOptions', 'restoredMigrationProgress', 'migrationOutcome', 'isTerminalMigrationEvent', 'forgetMigration', 'waitingMessage', 'finalizeMigration', 'renderStageResults', 'clearPrivateLocalData', 'setPrivateDataExpiry', 'expirePrivateLocalData'];
 const extracted = functionNames.map(name => {
     const match = source.match(new RegExp('^(?:async )?function ' + name + '\\([^]*?^}', 'm'));
@@ -254,6 +254,18 @@ test('critical failures keep export and all unrun selected stages available', as
     assert.deepEqual(JSON.parse(storage.get('migration_retry_options')), ['sync_movie_resume_points_choice']);
 });
 
+test('the final message tells how many items each stage imported', async () => {
+    const { context, state } = browserFixture();
+    const steps = [{ name: 'lists', status: 'skipped' }, { name: 'dropped shows', status: 'completed', totals: { added: 2, present: 1, failed: 0 } }];
+    await context.finalizeMigration({ type: 'complete', success: true, steps });
+    assert.equal(state.alerts[0], 'Migration completed successfully.\ndropped shows: 2 added, 1 already in PMDB, 0 not imported');
+    steps.push({ name: 'show resume points', option: 'sync_show_resume_points_choice', status: 'failed' });
+    await context.finalizeMigration({ type: 'complete', success: false, steps });
+    assert.match(state.alerts[1], /Unfinished: show resume points\..*\ndropped shows: 2 added, 1 already in PMDB, 0 not imported$/);
+    await context.finalizeMigration({ type: 'complete', success: true, steps: [{ status: 'completed' }] });
+    assert.match(state.alerts[2], /Check the logs/);
+});
+
 test('only successful completion removes export data and preserves logs', async () => {
     const { context, storage, state } = browserFixture({ trakt_data_file: 'fixture.zip', migration_logs: 'fixture-log' });
     await context.finalizeMigration({ type: 'complete', success: true, steps: [{ status: 'completed' }] });
@@ -397,6 +409,48 @@ test('dropped-only payload excludes profile, filename, notes and unrelated datas
         'hidden-dropped': [{type: 'show', note: 'private', show: {title: 'private', ids: {tmdb: 7, imdb: 'private'}}}]
     }});
     assert.deepEqual(JSON.parse(JSON.stringify(payload.trakt_data)), {'hidden-dropped': [{type:'show', show:{ids:{tmdb:7}}}]});
+});
+
+test('the dropped-show picker puts unfinished shows first, longest pause on top', () => {
+    const {context} = browserFixture();
+    const show = (tmdb, title, aired_episodes) => ({title, year: 2020, ids: {tmdb}, aired_episodes});
+    const play = (tmdb, title, season, number, watched_at) => ({type: 'episode', watched_at, show: show(tmdb, title), episode: {season, number}});
+    const choices = context.droppedShowChoices({
+        file_name: 'export.zip', 'user-profile': {username: 'private'},
+        'watched-history': [
+            play(1, 'Paused recently', 1, 1, '2026-05-01T20:00:00.000Z'), play(1, 'Paused recently', 1, 1, '2026-06-01T20:00:00.000Z'),
+            play(1, 'Paused recently', 1, 1, '2026-04-01T20:00:00.000Z'), play(1, 'Paused recently', 0, 1, '2026-07-01T20:00:00.000Z'),
+            play(2, 'Finished', 1, 1, '2020-01-01T20:00:00.000Z'), play(2, 'Finished', 2, 1, '2020-01-02T20:00:00.000Z'),
+            play(3, 'Paused long ago', 1, 1, '2022-03-04T05:06:07.000Z'),
+            play(4, 'Unknown date', 1, 1, '1970-01-01T00:00:00.000Z'), play(5, 'Unknown length', 1, 1, '2021-01-01T20:00:00.000Z'),
+            play(6, 'Only a special', 0, 1, '2021-01-01T20:00:00.000Z'), {type: 'movie', movie: {title: 'Film', ids: {tmdb: 3}}}],
+        'watched-shows': [show(1, 'Paused recently', 10), show(2, 'Finished', 2), show(3, 'Paused long ago', 3), show(4, 'Unknown date', 5),
+            show(6, 'Only a special', 8)].map(show => ({show})),
+        'watched-playback': [{type: 'episode', progress: 20, show: show(7, 'Not one episode finished', 8), episode: {season: 1, number: 1}}],
+        'lists-watchlist': [{type: 'show', show: show(8, 'Another show')}, {type: 'show', show: {title: 'Without ID', ids: {trakt: 9}}}],
+    });
+    assert.deepEqual(Array.from(choices, choice => [choice.id, choice.unfinished, choice.text]), [
+        [4, true, 'Unknown date (2020): 1 of 5 episodes'],
+        [3, true, 'Paused long ago (2020): 1 of 3 episodes, last watched 2022-03-04'],
+        [1, true, 'Paused recently (2020): 1 of 10 episodes, last watched 2026-06-01'],
+        [8, false, 'Another show (2020)'], [2, false, 'Finished (2020)'], [7, false, 'Not one episode finished (2020)'],
+        [6, false, 'Only a special (2020)'], [5, false, 'Unknown length (2020)'],
+    ]);
+});
+
+test('the dropped-show search finds every show and never hides a ticked one', () => {
+    const {context} = browserFixture();
+    const label = (textContent, unfinished, checked = false) =>
+        ({textContent, dataset: {unfinished: String(unfinished)}, style: {}, querySelector: () => ({checked})});
+    const visible = (search, ...children) => {
+        Object.assign(context, {droppedSearch: {value: search}, droppedOptions: {children}});
+        context.filterDroppedTitles();
+        return children.filter(child => child.style.display === 'block').map(child => child.textContent);
+    };
+    const paused = label('Paused', true), finished = label('Finished', false), ticked = label('Ticked', false, true);
+    assert.deepEqual(visible('', paused, finished, ticked), ['Paused', 'Ticked']);
+    assert.deepEqual(visible(' FINI ', paused, finished, ticked), ['Finished', 'Ticked']);
+    assert.deepEqual(visible('', finished, label('Unknown length', false)), ['Finished', 'Unknown length']);
 });
 
 test('a failed sign-in says whether the key, PMDB or the website is the problem', () => {

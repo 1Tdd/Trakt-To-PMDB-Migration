@@ -442,6 +442,7 @@ const droppedChoice = document.getElementById("sync_dropped_shows_choice");
 const droppedPicker = document.getElementById("dropped-picker");
 const droppedSearch = document.getElementById("dropped-search");
 const droppedOptions = document.getElementById("dropped-options");
+const droppedHint = document.getElementById("dropped-hint");
 const droppedToggle = document.getElementById("toggle-dropped");
 function setDroppedExpanded(expanded) {
     droppedPicker.hidden = !expanded;
@@ -452,6 +453,34 @@ function setDroppedExpanded(expanded) {
 }
 droppedToggle.addEventListener("click", () => setDroppedExpanded(droppedPicker.hidden));
 let pickerLoading = false;
+
+/** Every show of the export, for picking the dropped ones: first those watched only in part, longest pause first. */
+function droppedShowChoices(data) {
+    const shows = new Map();
+    for (const [dataset, rows] of Object.entries(data)) {
+        if (!Array.isArray(rows)) continue;
+        for (const row of rows) {
+            const show = row?.show;
+            if (!show?.ids?.tmdb || !show.title) continue;
+            if (!shows.has(show.ids.tmdb)) {
+                shows.set(show.ids.tmdb, {id: show.ids.tmdb, name: show.title + (show.year ? ` (${show.year})` : ""), aired: 0, watched: new Set(), last: ""});
+            }
+            const entry = shows.get(show.ids.tmdb);
+            entry.aired ||= Number(show.aired_episodes) || 0;
+            // Trakt does not count specials, which are season 0, as aired episodes.
+            if (dataset === "watched-history" && row.episode?.season > 0) {
+                entry.watched.add(`${row.episode.season}:${row.episode.number}`);
+                if (row.watched_at > entry.last) entry.last = row.watched_at;
+            }
+        }
+    }
+    return [...shows.values()].map(({id, name, aired, watched, last}) => {
+        const unfinished = watched.size > 0 && watched.size < aired;
+        const date = last > "1971" ? `, last watched ${last.slice(0, 10)}` : ""; // Trakt exports an unknown date as 1970-01-01.
+        return {id, unfinished, last, text: unfinished ? `${name}: ${watched.size} of ${aired} episodes${date}` : name};
+    }).sort((a, b) => b.unfinished - a.unfinished || (a.unfinished && a.last.localeCompare(b.last)) || a.text.localeCompare(b.text));
+}
+
 async function showDroppedPicker() {
     droppedToggle.hidden = true;
     setDroppedExpanded(false);
@@ -463,30 +492,29 @@ async function showDroppedPicker() {
         droppedToggle.hidden = false;
         setDroppedExpanded(true);
         if (droppedOptions.childElementCount) return;
-        const titles = new Map();
-        for (const rows of Object.values(data)) {
-            if (!Array.isArray(rows)) continue;
-            for (const row of rows) {
-                const show = row?.show;
-                if (show?.ids?.tmdb && show.title) titles.set(show.ids.tmdb, show);
-            }
-        }
-        for (const show of [...titles.values()].sort((a,b) => a.title.localeCompare(b.title))) {
+        const choices = droppedShowChoices(data);
+        for (const {id, unfinished, text} of choices) {
             const label = document.createElement("label");
             const box = document.createElement("input");
             box.type = "checkbox";
-            box.value = String(show.ids.tmdb);
-            label.append(box, " " + show.title + (show.year ? " (" + show.year + ")" : ""));
+            box.value = String(id);
+            label.dataset.unfinished = String(unfinished);
+            label.append(box, " " + text);
             droppedOptions.append(label);
         }
-        if (!titles.size) droppedOptions.textContent = "No selectable TV series found in this export.";
+        droppedHint.hidden = !choices.some(choice => choice.unfinished);
+        if (!choices.length) droppedOptions.textContent = "No selectable TV series found in this export.";
         filterDroppedTitles();
     } finally { pickerLoading = false; }
 }
 function filterDroppedTitles() {
     const search = droppedSearch.value.trim().toLowerCase();
-    for (const label of droppedOptions.children) {
-        label.style.display = label.textContent.toLowerCase().includes(search) ? "block" : "none";
+    const labels = Array.from(droppedOptions.children);
+    const unfinishedOnly = !search && labels.some(label => label.dataset.unfinished === "true");
+    for (const label of labels) {
+        const matches = unfinishedOnly ? label.dataset.unfinished === "true" : label.textContent.toLowerCase().includes(search);
+        // A ticked show stays visible, so that nothing is submitted unseen.
+        label.style.display = matches || label.querySelector("input").checked ? "block" : "none";
     }
 }
 droppedSearch.addEventListener("input", filterDroppedTitles);
@@ -969,7 +997,9 @@ function migrationOutcome(data) {
     const failed = steps.filter(step => step.status === "failed" || step.status === "not-run");
     const retryOptions = [...new Set([...(data.failed_steps || []), ...failed.map(step => step.option)])].filter(Boolean);
     const success = data.type === "complete" && data.success === true && retryOptions.length === 0;
-    return { success, retryOptions, failedNames: failed.map(step => step.name).join(", ") };
+    const totals = steps.filter(step => step.totals).map(({ name, totals }) =>
+        `\n${name}: ${totals.added} added, ${totals.present} already in PMDB, ${totals.failed} not imported`).join("");
+    return { success, retryOptions, failedNames: failed.map(step => step.name).join(", "), totals };
 }
 
 function isTerminalMigrationEvent(data) {
@@ -997,11 +1027,11 @@ async function finalizeMigration(data) {
         localStorage.removeItem("migration_retry_options");
         localStorage.removeItem("trakt_data_file");
         await clearDatabase(TRAKT_DB_NAME, TRAKT_DB_VERSION, TRAKT_STORE_NAME, TRAKT_DATA_KEY);
-        alert("Migration completed successfully. Check the logs for the stage summary.");
+        alert(`Migration completed successfully.${outcome.totals || " Check the logs for the stage summary."}`);
     } else {
         localStorage.setItem("migration_retry_options", JSON.stringify(outcome.retryOptions));
         const unfinished = outcome.failedNames ? ` Unfinished: ${outcome.failedNames}.` : "";
-        alert(`${data.message || "Migration did not fully succeed."}${unfinished} Your export and logs are preserved, and the unfinished stages will be selected once you connect PMDB again.`);
+        alert(`${data.message || "Migration did not fully succeed."}${unfinished} Your export and logs are preserved, and the unfinished stages will be selected once you connect PMDB again.${outcome.totals}`);
     }
     return outcome;
 }

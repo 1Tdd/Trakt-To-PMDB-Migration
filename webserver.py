@@ -389,6 +389,7 @@ def migrate_data(sync_context: dict, sync_options: dict, event_queue: queue.Queu
             checkpoint()
             sync_context.migration_step = step
             sync_context.migration_stage = label
+            sync_context.totals.clear()
             stage_status = "skipped"
             if sync_options.get(option):
                 try:
@@ -398,6 +399,9 @@ def migrate_data(sync_context: dict, sync_options: dict, event_queue: queue.Queu
                     stage_status = "failed"
                     enqueue_event(event_queue, {"type": "log", "level": "error", "message": f"The {label} request failed or timed out. {REPEAT_HINT}"})
             result = {**current_stage, "status": stage_status}
+            if sync_context.totals:
+                # Only the summary outlives the job: a page that connects after a short import sees no log lines.
+                result["totals"] = dict(sync_context.totals)
             results.append(result)
             if release_key:
                 sync_context.trakt_data.pop(release_key, None)

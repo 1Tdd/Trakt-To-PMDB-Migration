@@ -25,7 +25,7 @@ if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(errors="replace")
 
 pmdb_api_url = "https://publicmetadb.com/api"
-version = "2.0.1"
+version = "2.1.0"
 userAgent = f"TraktMigration/{version}"
 
 REQUEST_TIMEOUT = (5, 30)
@@ -73,6 +73,7 @@ class SyncContext:
     event_queue: queue.Queue | None = None
     tmdb_ids: dict = field(default_factory=dict)  # Trakt IDs already looked up in PMDB.
     unanswered: int = 0  # Requests in a row that PMDB left unanswered.
+    totals: Counter = field(default_factory=Counter)  # Items the current stage added, found in PMDB or could not import.
 
     @property
     def username(self) -> str:
@@ -432,6 +433,7 @@ def sync_watchlist(ctx: SyncContext) -> bool:
 
 
 def report_totals(ctx: SyncContext, place: str, added: int, present: int, failed: int) -> bool:
+    ctx.totals.update(added=added, present=present, failed=failed)
     log(f"{place}: {added} added, {present} already in PMDB, {failed} not imported.",
         level="error" if failed else "info", ctx=ctx)
     return not failed
@@ -776,20 +778,22 @@ def sync_resume_points(ctx: SyncContext, sync_type: str) -> bool:
 
 
 def submit_dropped_shows_to_pmdb(ctx: SyncContext, dropped_shows: list) -> bool:
-    all_success = True
+    present = failed = 0
     progress = Progress(ctx, len(dropped_shows), "Importing dropped shows")
     for show in dropped_shows:
         tmdb_id = resolve_tmdb_id(ctx, show.get("show") or {}, "tv")
         if tmdb_id is None:
-            all_success = False
+            failed += 1
         else:
             # Dropping a show again changes nothing; PMDB then answers {"already": true}.
             response = call_pmdb(ctx, "post", "/dropped", json={"media_type": "tv", "tmdb_id": tmdb_id})
-            if not accepted(response) and not (response is not None and response.status_code < 300 and body_of(response).get("already")):
-                all_success = False
+            if response is not None and response.status_code < 300 and body_of(response).get("already"):
+                present += 1
+            elif not accepted(response):
+                failed += 1
                 log(f"Could not mark {label('tv', tmdb_id)} as dropped ({outcome(response)}).", level="error", ctx=ctx)
         progress.advance()
-    return all_success
+    return report_totals(ctx, "Dropped shows", len(dropped_shows) - present - failed, present, failed)
 
 
 @stage
@@ -801,7 +805,4 @@ def sync_dropped_shows(ctx: SyncContext) -> bool:
     if not dropped_shows:
         log("No dropped shows to import.", ctx=ctx)
         return True
-    success = submit_dropped_shows_to_pmdb(ctx, dropped_shows)
-    log("Dropped shows synced successfully!" if success else "Some dropped shows were not imported; see the log.",
-        level="info" if success else "error", ctx=ctx)
-    return success
+    return submit_dropped_shows_to_pmdb(ctx, dropped_shows)
